@@ -2682,12 +2682,65 @@ const relativePath = `${imageDirectory}/${fileName}`;
           vditorResetForScroll.addEventListener('keydown', handleKeyDown as EventListener);
         }
         
-        // 修复 Vditor 3.11.2 IR 撤销/重做后光标回退到代码块开头的问题：
-        // 包装 undo/redo 方法，统一覆盖快捷键与工具栏按钮；仅当 IR 代码块内选区撤销/重做时恢复光标
+        // 修复 Vditor 3.11.2 IR 撤销/重做相关问题：
+        // 1) undo/redo 后恢复代码块内光标（Vditor 快照里的 <wbr> 可能停留在代码块开头）
+        // 2) 中文输入法每次 compositionend 立即落一个独立撤销快照：Vditor 的 processAfterRender
+        //    用 undoDelay(800ms) 防抖，会清掉上一次定时器，把 800ms 内的多次上屏合并成一步；
+        //    英文连续键入仍沿用 Vditor 原有 undoDelay 分组，不改变其粒度
         const vditorInternalForUndo = (vditor as any).vditor;
         const undoManager = vditorInternalForUndo?.undo;
         let originalUndoMethod: ((internalVditor?: any) => void) | null = null;
         let originalRedoMethod: ((internalVditor?: any) => void) | null = null;
+        let originalAddToUndoStackMethod: ((internalVditor?: any) => void) | null = null;
+        let isManualUndoSnapshot = false;
+        let pendingImeTimerId: number | null = null;
+        let compositionStartTimerId: number | null = null;
+        let lastUndoMarkdown: string | null = null;
+
+        const getCurrentIrMarkdown = (internalVditor: any): string | null => {
+          try {
+            if (!internalVditor || internalVditor.currentMode !== 'ir') return null;
+            const lute = internalVditor.lute;
+            const root = internalVditor.ir?.element as HTMLElement | null;
+            if (!lute || typeof lute.VditorIRDOM2Md !== 'function' || !root) return null;
+            return lute.VditorIRDOM2Md(root.innerHTML) as string;
+          } catch {
+            return null;
+          }
+        };
+
+        const refreshLastUndoMarkdown = (internalVditor: any) => {
+          const markdown = getCurrentIrMarkdown(internalVditor);
+          if (markdown !== null) {
+            lastUndoMarkdown = markdown;
+          }
+        };
+
+        const manualAddUndoSnapshot = (internalVditor: any) => {
+          if (!undoManager || !internalVditor || internalVditor.currentMode !== 'ir') return;
+          isManualUndoSnapshot = true;
+          try {
+            undoManager.addToUndoStack(internalVditor);
+          } finally {
+            isManualUndoSnapshot = false;
+          }
+        };
+
+        // 仅在内容确实相对上次快照发生变化（或撤销栈为空、需要建立初始快照）时落快照，
+        // 避免仅移动光标时因 Vditor 快照内 <wbr> 位置变化而产生“空撤销步”
+        const flushImeUndoSnapshot = (internalVditor: any): boolean => {
+          if (!undoManager || !internalVditor || internalVditor.currentMode !== 'ir') return false;
+          const stack = internalVditor.undo?.ir?.undoStack;
+          const stackLength = Array.isArray(stack) ? stack.length : 0;
+          const markdown = getCurrentIrMarkdown(internalVditor);
+          const contentChanged = markdown === null || lastUndoMarkdown === null || markdown !== lastUndoMarkdown;
+          if (!contentChanged && stackLength > 0) return false;
+          manualAddUndoSnapshot(internalVditor);
+          return true;
+        };
+
+        lastUndoMarkdown = getCurrentIrMarkdown(vditorInternalForUndo);
+
         if (undoManager && typeof undoManager.undo === 'function' && typeof undoManager.redo === 'function') {
           originalUndoMethod = undoManager.undo;
           originalRedoMethod = undoManager.redo;
@@ -2699,6 +2752,7 @@ const relativePath = `${imageDirectory}/${fileName}`;
             if (snapshot) {
               restoreIrCodeBlockSelection(internalVditor, snapshot);
             }
+            refreshLastUndoMarkdown(internalVditor);
             return result;
           };
           undoManager.redo = (internalVditor: any) => {
@@ -2707,8 +2761,64 @@ const relativePath = `${imageDirectory}/${fileName}`;
             if (snapshot) {
               restoreIrCodeBlockSelection(internalVditor, snapshot);
             }
+            refreshLastUndoMarkdown(internalVditor);
             return result;
           };
+        }
+
+        if (undoManager && typeof undoManager.addToUndoStack === 'function') {
+          originalAddToUndoStackMethod = undoManager.addToUndoStack;
+          undoManager.addToUndoStack = (internalVditor: any) => {
+            // IME 提交时已手动落过快照：跳过该次提交对应的 Vditor 防抖定时器稍后重复落快照；
+            // 若期间又有新的普通输入重置了定时器（timerId 变化），则放行新的定时器快照
+            if (!isManualUndoSnapshot && pendingImeTimerId !== null) {
+              const currentTimerId = internalVditor?.ir?.processTimeoutId;
+              if (typeof currentTimerId === 'number' && currentTimerId === pendingImeTimerId) {
+                pendingImeTimerId = null;
+                return;
+              }
+              pendingImeTimerId = null;
+            }
+            const result = originalAddToUndoStackMethod!.call(undoManager, internalVditor);
+            refreshLastUndoMarkdown(internalVditor);
+            return result;
+          };
+        }
+
+        const handleCompositionStart = () => {
+          const internal = (vditor as any).vditor;
+          if (!internal || internal.currentMode !== 'ir') return;
+          const timerId = internal.ir?.processTimeoutId;
+          compositionStartTimerId = typeof timerId === 'number' ? timerId : null;
+          // 在输入法开始组合前，先把之前尚未落盘的普通编辑（如连续英文键入/粘贴）单独收为一步，
+          // 避免紧随其后的 IME 上屏与之前的编辑合并
+          const flushed = flushImeUndoSnapshot(internal);
+          if (flushed && compositionStartTimerId !== null) {
+            pendingImeTimerId = compositionStartTimerId;
+          }
+        };
+
+        const handleCompositionEnd = () => {
+          const internal = (vditor as any).vditor;
+          if (!internal || internal.currentMode !== 'ir') {
+            compositionStartTimerId = null;
+            return;
+          }
+          const timerId = internal.ir?.processTimeoutId;
+          const currentTimerId = typeof timerId === 'number' ? timerId : null;
+          const flushed = flushImeUndoSnapshot(internal);
+          // 每次上屏都立即成为独立撤销步；同时标记该次提交对应的防抖定时器稍后跳过重复快照
+          if (currentTimerId !== null && (currentTimerId !== compositionStartTimerId || flushed)) {
+            pendingImeTimerId = currentTimerId;
+          } else if (flushed && compositionStartTimerId !== null) {
+            pendingImeTimerId = compositionStartTimerId;
+          }
+          compositionStartTimerId = null;
+        };
+
+        if (vditorResetForScroll) {
+          vditorResetForScroll.addEventListener('compositionstart', handleCompositionStart as EventListener);
+          vditorResetForScroll.addEventListener('compositionend', handleCompositionEnd as EventListener);
         }
 
         // 项目快捷键说明把 Ctrl+Shift+Z 标为重做，但 Vditor 默认只绑定了 Ctrl+Y；在 IR 编辑器内补齐
@@ -2739,6 +2849,9 @@ const relativePath = `${imageDirectory}/${fileName}`;
         (vditorRef.current as any)._undoManager = undoManager;
         (vditorRef.current as any)._originalUndoMethod = originalUndoMethod;
         (vditorRef.current as any)._originalRedoMethod = originalRedoMethod;
+        (vditorRef.current as any)._originalAddToUndoStackMethod = originalAddToUndoStackMethod;
+        (vditorRef.current as any)._compositionStartHandler = handleCompositionStart;
+        (vditorRef.current as any)._compositionEndHandler = handleCompositionEnd;
         (vditorRef.current as any)._redoShiftZHandler = handleRedoShiftZ;
         (vditorRef.current as any)._cancelAutoScrollRaf = () => {
           if (autoScrollRafId !== null) {
@@ -2759,6 +2872,9 @@ const relativePath = `${imageDirectory}/${fileName}`;
         const undoManager = (vditorRef.current as any)._undoManager;
         const originalUndoMethod = (vditorRef.current as any)._originalUndoMethod;
         const originalRedoMethod = (vditorRef.current as any)._originalRedoMethod;
+        const originalAddToUndoStackMethod = (vditorRef.current as any)._originalAddToUndoStackMethod;
+        const compositionStartHandler = (vditorRef.current as any)._compositionStartHandler;
+        const compositionEndHandler = (vditorRef.current as any)._compositionEndHandler;
         const redoShiftZHandler = (vditorRef.current as any)._redoShiftZHandler;
         const cancelAutoScrollRaf = (vditorRef.current as any)._cancelAutoScrollRaf;
         const tabKeydownHandler = (vditorRef.current as any)._tabKeydownHandler;
@@ -2810,6 +2926,7 @@ const relativePath = `${imageDirectory}/${fileName}`;
         if (undoManager) {
           if (originalUndoMethod) undoManager.undo = originalUndoMethod;
           if (originalRedoMethod) undoManager.redo = originalRedoMethod;
+          if (originalAddToUndoStackMethod) undoManager.addToUndoStack = originalAddToUndoStackMethod;
         }
         if (cancelAutoScrollRaf) {
           cancelAutoScrollRaf();
@@ -2818,6 +2935,8 @@ const relativePath = `${imageDirectory}/${fileName}`;
           if (handleKeyDown) vditorReset.removeEventListener('keydown', handleKeyDown);
           if (handleNativeInput) vditorReset.removeEventListener('input', handleNativeInput);
           if (handlePaste) vditorReset.removeEventListener('paste', handlePaste);
+          if (compositionStartHandler) vditorReset.removeEventListener('compositionstart', compositionStartHandler);
+          if (compositionEndHandler) vditorReset.removeEventListener('compositionend', compositionEndHandler);
           if (redoShiftZHandler) vditorReset.removeEventListener('keydown', redoShiftZHandler);
         }
         if (tabKeydownHandler && containerRef.current) {
