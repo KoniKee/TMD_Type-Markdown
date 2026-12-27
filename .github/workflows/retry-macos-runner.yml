@@ -39,9 +39,11 @@ jobs:
           log "Inspecting workflow run $RUN_ID in $REPO (attempt $RUN_ATTEMPT)"
 
           # --paginate may emit one JSON object per page, so slurp all pages and
-          # flatten their .jobs arrays into a single array.
+          # flatten their .jobs arrays into a single array. When a run has been
+          # re-run (run_attempt > 1), the jobs API returns jobs from every attempt,
+          # so only keep jobs that belong to the current attempt.
           jobs_json=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=all&per_page=100" \
-            | jq -s '[.[] | (.jobs // [])[]]')
+            | jq -s --argjson attempt "$RUN_ATTEMPT" '[.[] | (.jobs // [])[] | select((.run_attempt // 1) == $attempt)]')
 
           total_jobs=$(printf '%s' "$jobs_json" | jq 'length')
           log "Fetched $total_jobs job(s):"
