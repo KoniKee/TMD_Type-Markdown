@@ -101,6 +101,252 @@ function countPlainText(md: string): number {
   return text.length;
 }
 
+// ============================================
+// Vditor IR 撤销/重做后的光标恢复
+// ============================================
+// Vditor 3.11.2 的 undo 会整块替换 .vditor-reset 的 innerHTML，并用快照里的 <wbr> 恢复选区；
+// 在 IR 代码块中，快照里的 <wbr> 可能停留在代码块开头，导致撤销后光标跳回块首。
+// 这里在 undo/redo 前后按代码块源码文本内的偏移映射光标，只干预 IR 代码块内的选区。
+
+const IR_CODE_BLOCK_SELECTOR = '.vditor-ir__node[data-type="code-block"]';
+const IR_CODE_SOURCE_SELECTOR = 'pre.vditor-ir__marker--pre';
+
+interface IrUndoTextRecord {
+  node: Text;
+  start: number;
+  end: number;
+}
+
+interface IrUndoTextDiff {
+  oldChangeStart: number;
+  oldChangeEnd: number;
+  newChangeStart: number;
+  newChangeEnd: number;
+  oldSegmentLength: number;
+  newSegmentLength: number;
+}
+
+interface IrCodeBlockUndoSnapshot {
+  codeTexts: string[];
+  caretBlockIndex: number;
+  startOffset: number;
+  endOffset: number;
+  collapsed: boolean;
+}
+
+interface IrTextPosition {
+  node: Node;
+  offset: number;
+}
+
+function getIrCodeBlockElements(root: HTMLElement): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>(IR_CODE_BLOCK_SELECTOR));
+}
+
+function getIrCodeSourceElement(codeBlock: HTMLElement): HTMLElement | null {
+  return codeBlock.querySelector<HTMLElement>(IR_CODE_SOURCE_SELECTOR);
+}
+
+function findClosestIrCodeBlock(node: Node, root: HTMLElement): HTMLElement | null {
+  const element = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
+  if (!element || !root.contains(element)) return null;
+  const codeBlock = element.closest(IR_CODE_BLOCK_SELECTOR) as HTMLElement | null;
+  return codeBlock && root.contains(codeBlock) ? codeBlock : null;
+}
+
+function getIrTextOffsetWithinElement(element: HTMLElement, container: Node, offset: number): number | null {
+  if (!element.contains(container)) return null;
+  try {
+    const range = document.createRange();
+    range.setStart(element, 0);
+    range.setEnd(container, offset);
+    return range.toString().length;
+  } catch {
+    return null;
+  }
+}
+
+function collectIrTextRecords(root: HTMLElement): { text: string; records: IrUndoTextRecord[] } {
+  const records: IrUndoTextRecord[] = [];
+  let text = '';
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let current = walker.nextNode();
+  while (current) {
+    const textNode = current as Text;
+    records.push({ node: textNode, start: text.length, end: text.length + textNode.data.length });
+    text += textNode.data;
+    current = walker.nextNode();
+  }
+  return { text, records };
+}
+
+function resolveIrTextPosition(root: HTMLElement, offset: number): IrTextPosition | null {
+  const { text, records } = collectIrTextRecords(root);
+  const clamped = Math.max(0, Math.min(offset, text.length));
+  if (records.length === 0) {
+    return { node: root.querySelector('code') || root, offset: 0 };
+  }
+  for (const record of records) {
+    if (clamped > record.start && clamped < record.end) {
+      return { node: record.node, offset: clamped - record.start };
+    }
+    if (clamped === record.end) {
+      return { node: record.node, offset: record.node.data.length };
+    }
+    if (clamped === record.start) {
+      return { node: record.node, offset: 0 };
+    }
+  }
+  const lastRecord = records[records.length - 1];
+  return { node: lastRecord.node, offset: lastRecord.node.data.length };
+}
+
+function diffIrUndoText(oldText: string, newText: string): IrUndoTextDiff | null {
+  if (oldText === newText) return null;
+  const maxPrefix = Math.min(oldText.length, newText.length);
+  let prefix = 0;
+  while (prefix < maxPrefix && oldText.charCodeAt(prefix) === newText.charCodeAt(prefix)) {
+    prefix++;
+  }
+  const maxSuffix = Math.min(oldText.length - prefix, newText.length - prefix);
+  let suffix = 0;
+  while (
+    suffix < maxSuffix &&
+    oldText.charCodeAt(oldText.length - 1 - suffix) === newText.charCodeAt(newText.length - 1 - suffix)
+  ) {
+    suffix++;
+  }
+  return {
+    oldChangeStart: prefix,
+    oldChangeEnd: oldText.length - suffix,
+    newChangeStart: prefix,
+    newChangeEnd: newText.length - suffix,
+    oldSegmentLength: oldText.length - suffix - prefix,
+    newSegmentLength: newText.length - suffix - prefix,
+  };
+}
+
+function mapIrUndoTextOffset(diff: IrUndoTextDiff, oldOffset: number, newTextLength: number): number {
+  const c = Math.max(0, oldOffset);
+  if (diff.oldSegmentLength === 0) {
+    // 新文本插入了内容（例如撤销删除）：光标随之后的文本右移
+    return c < diff.oldChangeStart ? c : Math.min(c + diff.newSegmentLength, newTextLength);
+  }
+  if (diff.newSegmentLength === 0) {
+    // 旧文本的一部分被删除（例如撤销输入）：光标落在删除区间起点
+    if (c <= diff.oldChangeStart) return c;
+    if (c <= diff.oldChangeEnd) return diff.newChangeStart;
+    return Math.max(0, c - diff.oldSegmentLength);
+  }
+  // 替换
+  if (c <= diff.oldChangeStart) return c;
+  if (c >= diff.oldChangeEnd) {
+    return Math.max(0, Math.min(c + diff.newSegmentLength - diff.oldSegmentLength, newTextLength));
+  }
+  return diff.newChangeStart;
+}
+
+function captureIrCodeBlockUndoSnapshot(vditorInternal: any): IrCodeBlockUndoSnapshot | null {
+  if (!vditorInternal || vditorInternal.currentMode !== 'ir') return null;
+  const root = vditorInternal.ir?.element as HTMLElement | null;
+  if (!root) return null;
+  const codeBlocks = getIrCodeBlockElements(root);
+  if (codeBlocks.length === 0) return null;
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0) return null;
+  const range = selection.getRangeAt(0);
+  if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
+  const startBlock = findClosestIrCodeBlock(range.startContainer, root);
+  const endBlock = findClosestIrCodeBlock(range.endContainer, root);
+  if (!startBlock || !endBlock) return null;
+  const startBlockIndex = codeBlocks.indexOf(startBlock);
+  const endBlockIndex = codeBlocks.indexOf(endBlock);
+  if (startBlockIndex < 0 || endBlockIndex !== startBlockIndex) return null;
+  const sourceElement = getIrCodeSourceElement(startBlock);
+  if (!sourceElement) return null;
+  if (!sourceElement.contains(range.startContainer) || !sourceElement.contains(range.endContainer)) return null;
+  const startOffset = getIrTextOffsetWithinElement(sourceElement, range.startContainer, range.startOffset);
+  const endOffset = range.collapsed
+    ? startOffset
+    : getIrTextOffsetWithinElement(sourceElement, range.endContainer, range.endOffset);
+  if (startOffset === null || endOffset === null) return null;
+  return {
+    codeTexts: codeBlocks.map((block) => {
+      const source = getIrCodeSourceElement(block);
+      return source ? (source.textContent ?? '') : '';
+    }),
+    caretBlockIndex: startBlockIndex,
+    startOffset,
+    endOffset,
+    collapsed: range.collapsed,
+  };
+}
+
+function restoreIrCodeBlockSelection(vditorInternal: any, snapshot: IrCodeBlockUndoSnapshot): void {
+  if (!vditorInternal || vditorInternal.currentMode !== 'ir') return;
+  const root = vditorInternal.ir?.element as HTMLElement | null;
+  if (!root) return;
+  const codeBlocks = getIrCodeBlockElements(root);
+  if (codeBlocks.length !== snapshot.codeTexts.length || codeBlocks.length === 0) return;
+  const sourceElements = codeBlocks.map((block) => getIrCodeSourceElement(block));
+  if (sourceElements.some((source) => !source)) return;
+  const oldTexts = snapshot.codeTexts;
+  const newTexts = sourceElements.map((source) => source!.textContent ?? '');
+  let targetIndex: number | null = null;
+  const caretIndex = snapshot.caretBlockIndex;
+  if (newTexts[caretIndex] !== oldTexts[caretIndex]) {
+    targetIndex = caretIndex;
+  } else {
+    for (let i = 0; i < newTexts.length; i++) {
+      if (newTexts[i] !== oldTexts[i]) {
+        targetIndex = i;
+        break;
+      }
+    }
+  }
+  if (targetIndex === null) return;
+  const diff = diffIrUndoText(oldTexts[targetIndex], newTexts[targetIndex]);
+  if (!diff) return;
+  let newStart: number;
+  let newEnd: number;
+  if (snapshot.collapsed || targetIndex !== caretIndex) {
+    // 光标停在本次撤销/重做实际改动的位置（删除区间起点，或恢复/替换文本末尾）
+    newStart = diff.newChangeEnd;
+    newEnd = newStart;
+  } else {
+    newStart = mapIrUndoTextOffset(diff, snapshot.startOffset, newTexts[targetIndex].length);
+    newEnd = mapIrUndoTextOffset(diff, snapshot.endOffset, newTexts[targetIndex].length);
+    if (newStart > newEnd) {
+      const swap = newStart;
+      newStart = newEnd;
+      newEnd = swap;
+    }
+  }
+  const targetSource = sourceElements[targetIndex]!;
+  const startPos = resolveIrTextPosition(targetSource, newStart);
+  if (!startPos) return;
+  const range = document.createRange();
+  try {
+    range.setStart(startPos.node, startPos.offset);
+    if (newEnd === newStart) {
+      range.collapse(true);
+    } else {
+      const endPos = resolveIrTextPosition(targetSource, newEnd);
+      if (endPos) {
+        range.setEnd(endPos.node, endPos.offset);
+      } else {
+        range.collapse(true);
+      }
+    }
+  } catch {
+    return;
+  }
+  const selection = window.getSelection();
+  if (!selection) return;
+  selection.removeAllRanges();
+  selection.addRange(range);
+}
+
 // 文件转 base64
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -2436,12 +2682,64 @@ const relativePath = `${imageDirectory}/${fileName}`;
           vditorResetForScroll.addEventListener('keydown', handleKeyDown as EventListener);
         }
         
+        // 修复 Vditor 3.11.2 IR 撤销/重做后光标回退到代码块开头的问题：
+        // 包装 undo/redo 方法，统一覆盖快捷键与工具栏按钮；仅当 IR 代码块内选区撤销/重做时恢复光标
+        const vditorInternalForUndo = (vditor as any).vditor;
+        const undoManager = vditorInternalForUndo?.undo;
+        let originalUndoMethod: ((internalVditor?: any) => void) | null = null;
+        let originalRedoMethod: ((internalVditor?: any) => void) | null = null;
+        if (undoManager && typeof undoManager.undo === 'function' && typeof undoManager.redo === 'function') {
+          originalUndoMethod = undoManager.undo;
+          originalRedoMethod = undoManager.redo;
+          const boundUndo = originalUndoMethod!.bind(undoManager);
+          const boundRedo = originalRedoMethod!.bind(undoManager);
+          undoManager.undo = (internalVditor: any) => {
+            const snapshot = captureIrCodeBlockUndoSnapshot(internalVditor);
+            const result = boundUndo(internalVditor);
+            if (snapshot) {
+              restoreIrCodeBlockSelection(internalVditor, snapshot);
+            }
+            return result;
+          };
+          undoManager.redo = (internalVditor: any) => {
+            const snapshot = captureIrCodeBlockUndoSnapshot(internalVditor);
+            const result = boundRedo(internalVditor);
+            if (snapshot) {
+              restoreIrCodeBlockSelection(internalVditor, snapshot);
+            }
+            return result;
+          };
+        }
+
+        // 项目快捷键说明把 Ctrl+Shift+Z 标为重做，但 Vditor 默认只绑定了 Ctrl+Y；在 IR 编辑器内补齐
+        const handleRedoShiftZ = (e: KeyboardEvent) => {
+          if (e.isComposing || !(e.ctrlKey || e.metaKey) || e.altKey || !e.shiftKey) return;
+          if (e.code !== 'KeyZ' && e.key.toLowerCase() !== 'z') return;
+          const target = e.target as Node | null;
+          if (!vditorResetForScroll || (target && target !== vditorResetForScroll && !vditorResetForScroll.contains(target))) {
+            return;
+          }
+          const internal = (vditor as any).vditor;
+          const manager = internal?.undo;
+          if (!internal || internal.currentMode !== 'ir' || !manager || typeof manager.redo !== 'function') return;
+          e.preventDefault();
+          e.stopPropagation();
+          manager.redo(internal);
+        };
+        if (vditorResetForScroll) {
+          vditorResetForScroll.addEventListener('keydown', handleRedoShiftZ as EventListener);
+        }
+
         // 保存引用以便清理
         (vditorRef.current as any)._imageObserver = imageObserver;
         (vditorRef.current as any)._handleNativeInput = handleNativeInput;
         (vditorRef.current as any)._handlePaste = handlePaste;
         (vditorRef.current as any)._handleKeyDown = handleKeyDown;
         (vditorRef.current as any)._vditorReset = vditorResetForScroll;
+        (vditorRef.current as any)._undoManager = undoManager;
+        (vditorRef.current as any)._originalUndoMethod = originalUndoMethod;
+        (vditorRef.current as any)._originalRedoMethod = originalRedoMethod;
+        (vditorRef.current as any)._redoShiftZHandler = handleRedoShiftZ;
         (vditorRef.current as any)._cancelAutoScrollRaf = () => {
           if (autoScrollRafId !== null) {
             cancelAnimationFrame(autoScrollRafId);
@@ -2458,6 +2756,10 @@ const relativePath = `${imageDirectory}/${fileName}`;
         const handlePaste = (vditorRef.current as any)._handlePaste;
         const handleKeyDown = (vditorRef.current as any)._handleKeyDown;
         const vditorReset = (vditorRef.current as any)._vditorReset;
+        const undoManager = (vditorRef.current as any)._undoManager;
+        const originalUndoMethod = (vditorRef.current as any)._originalUndoMethod;
+        const originalRedoMethod = (vditorRef.current as any)._originalRedoMethod;
+        const redoShiftZHandler = (vditorRef.current as any)._redoShiftZHandler;
         const cancelAutoScrollRaf = (vditorRef.current as any)._cancelAutoScrollRaf;
         const tabKeydownHandler = (vditorRef.current as any)._tabKeydownHandler;
         const tocClickHandler = (vditorRef.current as any)._tocClickHandler;
@@ -2505,6 +2807,10 @@ const relativePath = `${imageDirectory}/${fileName}`;
             el.removeEventListener('scroll', scrollPositionHandler);
           });
         }
+        if (undoManager) {
+          if (originalUndoMethod) undoManager.undo = originalUndoMethod;
+          if (originalRedoMethod) undoManager.redo = originalRedoMethod;
+        }
         if (cancelAutoScrollRaf) {
           cancelAutoScrollRaf();
         }
@@ -2512,6 +2818,7 @@ const relativePath = `${imageDirectory}/${fileName}`;
           if (handleKeyDown) vditorReset.removeEventListener('keydown', handleKeyDown);
           if (handleNativeInput) vditorReset.removeEventListener('input', handleNativeInput);
           if (handlePaste) vditorReset.removeEventListener('paste', handlePaste);
+          if (redoShiftZHandler) vditorReset.removeEventListener('keydown', redoShiftZHandler);
         }
         if (tabKeydownHandler && containerRef.current) {
           containerRef.current.removeEventListener('keydown', tabKeydownHandler, true);
