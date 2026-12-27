@@ -467,6 +467,11 @@
   background-color: transparent !important;
 }
 
+/* 展开编辑代码块时隐藏只读预览块，避免源码块下方出现重复的不可编辑代码块 */
+.vditor .vditor-ir .vditor-ir__node--expand .vditor-ir__preview {
+  display: none !important;
+}
+
 .vditor .vditor-ir pre.vditor-reset .vditor-ir__marker--pre pre code,
 .vditor .vditor-ir pre.vditor-reset .vditor-ir__preview pre code {
   background-color: var(--code-block-bg) !important;
