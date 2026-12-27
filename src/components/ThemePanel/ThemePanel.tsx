@@ -1,10 +1,9 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
-import { Monitor, Sun, Moon, Upload, CheckCircle2, AlertCircle, X, Trash2 } from 'lucide-react';
+import { Monitor, Sun, Moon, Upload, CheckCircle2, AlertCircle, X } from 'lucide-react';
 import { useSettingsStore } from '../../stores/settingsStore';
-import { themeRegistry } from '../../themes/registry';
+import { themeRegistry, isBuiltinThemeId } from '../../themes/registry';
 import { importThemeFromFile } from '../../themes/yamlLoader';
 import { persistCustomThemes } from '../../themes/persistence';
-import { BUILTIN_THEME_IDS } from '../../themes';
 import type { ThemeDefinition, ThemeGroup } from '../../themes/types';
 
 interface ThemePanelProps {
@@ -55,7 +54,7 @@ export const ThemePanel: React.FC<ThemePanelProps> = ({ embedded = false, onClos
   }, []);
 
   const isBuiltin = useCallback((id: string) => {
-    return (BUILTIN_THEME_IDS as readonly string[]).includes(id);
+    return isBuiltinThemeId(id);
   }, []);
 
   const handleDeleteTheme = useCallback((e: React.MouseEvent, id: string) => {
@@ -121,7 +120,8 @@ export const ThemePanel: React.FC<ThemePanelProps> = ({ embedded = false, onClos
     if (!files || files.length === 0) return;
 
     const file = files[0];
-    if (!file.name.endsWith('.yaml') && !file.name.endsWith('.yml')) {
+    const lowerName = file.name.toLowerCase();
+    if (!lowerName.endsWith('.yaml') && !lowerName.endsWith('.yml')) {
       setImportStatus({ type: 'error', message: '请选择 .yaml 或 .yml 文件' });
       return;
     }

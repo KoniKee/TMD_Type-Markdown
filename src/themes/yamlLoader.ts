@@ -1,18 +1,25 @@
 import * as yaml from 'js-yaml';
-import { validateThemeRaw } from './validator';
-import { themeRegistry } from './registry';
+import { MAX_THEME_ID_LENGTH, validateThemeRaw } from './validator';
+import { isBuiltinThemeId, themeRegistry } from './registry';
 import { persistCustomThemes } from './persistence';
+import { generateUniqueId } from './cssGenerator';
 import type { ThemeImportResult } from './types';
 
 export type { ThemeImportResult } from './types';
 
 /**
  * 从 YAML 字符串解析并注册一个主题。
- * 如果 id 不提供，会从 name 自动生成。
- * 返回导入结果。
+ * 如果 id 不提供，会从 name 或 YAML 内的 id 自动生成。
+ * ID 冲突策略：与内置或任何已注册主题冲突时，生成真正唯一的新 ID（-2、-3…），
+ * 绝不覆盖内置主题，也不静默覆盖已有自定义主题。
+ * 返回导入结果（成功时包含最终使用的 theme.id）。
  */
 export function importThemeFromYaml(yamlContent: string, id?: string): ThemeImportResult {
-  let parsed: any;
+  if (typeof yamlContent !== 'string') {
+    return { success: false, error: 'YAML 内容必须为字符串' };
+  }
+
+  let parsed: unknown;
 
   try {
     parsed = yaml.load(yamlContent);
@@ -27,21 +34,21 @@ export function importThemeFromYaml(yamlContent: string, id?: string): ThemeImpo
   }
 
   const result = validateThemeRaw(parsed, id);
-
-  if (result.success) {
-    // 检查 ID 冲突 —— 如果内置主题已有同名 ID，追加后缀
-    let finalId = result.theme.id;
-    if (themeRegistry.has(finalId)) {
-      // 检查是否是内置主题，如果是，追加后缀避免冲突
-      if (isBuiltinId(finalId)) {
-        finalId = `${finalId}-custom-${Date.now().toString(36)}`;
-        result.theme.id = finalId;
-      }
-    }
-    themeRegistry.register(result.theme);
-    persistCustomThemes();
+  if (!result.success) {
+    return result;
   }
 
+  // 统一冲突处理：内置 ID 即使尚未写入注册表也视为已占用
+  result.theme.id = generateUniqueId(
+    result.theme.id,
+    (candidate) => isBuiltinThemeId(candidate) || themeRegistry.has(candidate)
+  );
+
+  if (!themeRegistry.register(result.theme)) {
+    return { success: false, error: '主题注册失败：主题 ID 不合法或受到内置主题保护' };
+  }
+
+  persistCustomThemes();
   return result;
 }
 
@@ -59,7 +66,7 @@ export function importThemeFromFile(file: File): Promise<ThemeImportResult> {
         return;
       }
 
-      // 从文件名生成 id
+      // 从文件名生成合法 ASCII ID；冲突会在 importThemeFromYaml 中继续唯一化
       const id = filenameToId(file.name);
       const result = importThemeFromYaml(content, id);
       resolve(result);
@@ -77,7 +84,11 @@ export function importThemeFromFile(file: File): Promise<ThemeImportResult> {
  * 从 YAML 文本读取并返回主题定义（不注册）。
  */
 export function parseThemeYaml(yamlContent: string, id?: string): ThemeImportResult {
-  let parsed: any;
+  if (typeof yamlContent !== 'string') {
+    return { success: false, error: 'YAML 内容必须为字符串' };
+  }
+
+  let parsed: unknown;
 
   try {
     parsed = yaml.load(yamlContent);
@@ -93,20 +104,17 @@ export function parseThemeYaml(yamlContent: string, id?: string): ThemeImportRes
   return validateThemeRaw(parsed, id);
 }
 
-function filenameToId(filename: string): string {
-  return filename
+/**
+ * 从文件名生成合法 ASCII 主题 ID：小写，非字母数字替换为连字符并规范化。
+ * 始终返回满足 isValidThemeId 的 ID（不会保留中文、引号、花括号等字符）。
+ */
+export function filenameToId(filename: string): string {
+  const base = (typeof filename === 'string' ? filename : '')
     .replace(/\.(yaml|yml)$/i, '')
     .toLowerCase()
-    .replace(/[^a-z0-9一-鿿-]/g, '-')
-    .replace(/--+/g, '-')
-    .replace(/^-|-$/g, '')
-    || 'imported-theme';
-}
-
-function isBuiltinId(id: string): boolean {
-  const builtinIds = [
-    'tian-qing', 'chen-guang', 'hu-po', 'na-tie',
-    'mo-ye', 'xing-yun', 'ji-guang', 'zi-teng',
-  ];
-  return builtinIds.includes(id);
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, MAX_THEME_ID_LENGTH)
+    .replace(/-+$/g, '');
+  return base || 'imported-theme';
 }
