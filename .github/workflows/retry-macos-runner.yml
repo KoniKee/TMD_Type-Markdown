@@ -1,0 +1,152 @@
+name: Retry macOS Runner Shortage
+
+on:
+  workflow_run:
+    workflows: ["Build Desktop App"]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+jobs:
+  retry-macos-runner:
+    name: Retry macOS job cancelled due to runner shortage
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Inspect jobs and retry only macOS runner-acquisition failures
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+
+          PRIMARY_MARKER='was not acquired by Runner of type hosted'
+          CAPACITY_MARKER='Due to capacity constraints, jobs targeting macOS arm64'
+
+          log() {
+            printf '[retry-macos-runner] %s\n' "$*"
+          }
+
+          log "Inspecting workflow run $RUN_ID in $REPO (attempt $RUN_ATTEMPT)"
+
+          # --paginate may emit one JSON object per page, so slurp all pages and
+          # flatten their .jobs arrays into a single array.
+          jobs_json=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=all&per_page=100" \
+            | jq -s '[.[] | (.jobs // [])[]]')
+
+          total_jobs=$(printf '%s' "$jobs_json" | jq 'length')
+          log "Fetched $total_jobs job(s):"
+          printf '%s' "$jobs_json" | jq -r '.[] | "  - job id=\(.id // "?"): \(.name // "(unnamed)") [conclusion=\(.conclusion // "null")]"'
+
+          # Only failure/cancelled jobs are candidates for the runner-shortage retry.
+          problem_jobs=$(printf '%s' "$jobs_json" | jq -c '
+            [ .[] | select((.conclusion // "") == "failure" or (.conclusion // "") == "cancelled") ]
+          ')
+          problem_count=$(printf '%s' "$problem_jobs" | jq 'length')
+
+          if [ "$problem_count" -eq 0 ]; then
+            log "retry skipped: no failure or cancelled jobs found in run $RUN_ID"
+            exit 0
+          fi
+
+          # Any other non-success conclusion (e.g. timed_out, startup_failure) is
+          # not a runner-shortage cancellation, so do not retry in that case.
+          other_abnormal_jobs=$(printf '%s' "$jobs_json" | jq -c '
+            [ .[] | select(
+                ((.conclusion // "") as $c
+                  | $c != "success" and $c != "skipped" and $c != "neutral"
+                    and $c != "failure" and $c != "cancelled")
+              ) ]
+          ')
+          other_abnormal_count=$(printf '%s' "$other_abnormal_jobs" | jq 'length')
+          if [ "$other_abnormal_count" -gt 0 ]; then
+            log "retry skipped: found $other_abnormal_count job(s) with unexpected non-success conclusions:"
+            printf '%s' "$other_abnormal_jobs" | jq -r '.[] | "  - job id=\(.id // "?") \(.name // "(unnamed)") [conclusion=\(.conclusion // "null")]"'
+            exit 0
+          fi
+
+          all_problems_are_runner_shortage=true
+          matched_job_ids=()
+
+          while IFS= read -r job; do
+            [ -n "$job" ] || continue
+            job_id=$(printf '%s' "$job" | jq -r '.id // empty')
+            job_name=$(printf '%s' "$job" | jq -r '.name // "(unnamed)"')
+            job_conclusion=$(printf '%s' "$job" | jq -r '.conclusion // ""')
+            log "Checking job id=${job_id:-?} name='$job_name' conclusion=$job_conclusion"
+
+            if [ -z "$job_id" ]; then
+              log "  -> missing job id; not retryable"
+              all_problems_are_runner_shortage=false
+              continue
+            fi
+
+            lowered_name=$(printf '%s' "$job_name" | tr '[:upper:]' '[:lower:]')
+            case "$lowered_name" in
+              *macos*) ;;
+              *)
+                log "  -> not a macOS job; this is a real failure/cancellation, retry skipped"
+                all_problems_are_runner_shortage=false
+                continue
+                ;;
+            esac
+
+            if ! annotations_json=$(gh api --paginate "repos/$REPO/check-runs/$job_id/annotations?per_page=100" \
+              | jq -s 'add // []'); then
+              log "  -> failed to fetch annotations; retry skipped for safety"
+              all_problems_are_runner_shortage=false
+              continue
+            fi
+
+            annotations_count=$(printf '%s' "$annotations_json" | jq 'length')
+            primary_matches=$(printf '%s' "$annotations_json" | jq --arg marker "$PRIMARY_MARKER" '
+              [ .[] | select(((.message // "") | tostring) | contains($marker)) ] | length
+            ')
+            capacity_matches=$(printf '%s' "$annotations_json" | jq --arg marker "$CAPACITY_MARKER" '
+              [ .[] | select(((.message // "") | tostring) | contains($marker)) ] | length
+            ')
+
+            log "  -> annotations=$annotations_count, runner-not-acquired matches=$primary_matches, capacity-warning matches=$capacity_matches"
+
+            if [ "$primary_matches" -eq 0 ]; then
+              log "  -> annotation lacks '$PRIMARY_MARKER'; not a runner shortage, retry skipped"
+              all_problems_are_runner_shortage=false
+              continue
+            fi
+
+            if [ "$capacity_matches" -gt 0 ]; then
+              log "  -> capacity warning annotation also present (supporting signal)"
+            fi
+
+            log "  -> matches: macOS job cancelled because no hosted runner was acquired"
+            matched_job_ids+=("$job_id")
+          done < <(printf '%s' "$problem_jobs" | jq -c '.[]')
+
+          if [ "$all_problems_are_runner_shortage" != true ] || [ "${#matched_job_ids[@]}" -eq 0 ]; then
+            log "retry skipped: not all failure/cancelled job(s) are macOS jobs that failed to acquire a hosted runner"
+            exit 0
+          fi
+
+          log "All $problem_count failure/cancelled job(s) are macOS runner-shortage cancellations: ${matched_job_ids[*]}"
+          target_job_id="${matched_job_ids[0]}"
+          if [ "${#matched_job_ids[@]}" -gt 1 ]; then
+            log "warning: multiple matching macOS jobs; rerunning only the first (job id $target_job_id) so concurrent --job reruns do not interfere with each other"
+          fi
+
+          log "Retrying workflow run $RUN_ID job $target_job_id ..."
+          if gh run rerun "$RUN_ID" --repo "$REPO" --job "$target_job_id"; then
+            log "retry triggered: run $RUN_ID job $target_job_id (next attempt will be #$((RUN_ATTEMPT + 1)))"
+          else
+            rc=$?
+            log "ERROR: retry failed: gh run rerun exited with code $rc for run $RUN_ID job $target_job_id"
+            exit "$rc"
+          fi
