@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
-use crate::PendingFile;
+use crate::PendingFiles;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DirEntry {
@@ -94,14 +94,13 @@ pub fn get_file_info(path: String) -> Result<FileInfo, String> {
 }
 
 #[tauri::command]
-pub fn get_pending_file(pending: tauri::State<PendingFile>) -> Option<String> {
-    let file = pending.0.lock().unwrap().clone();
-    file
+pub fn get_pending_files(pending: tauri::State<PendingFiles>) -> Vec<String> {
+    pending.0.lock().unwrap().clone()
 }
 
 #[tauri::command]
-pub fn clear_pending_file(pending: tauri::State<PendingFile>) {
-    *pending.0.lock().unwrap() = None;
+pub fn clear_pending_files(pending: tauri::State<PendingFiles>) {
+    pending.0.lock().unwrap().clear();
 }
 
 #[tauri::command]
