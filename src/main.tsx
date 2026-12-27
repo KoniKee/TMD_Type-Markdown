@@ -7,7 +7,7 @@ import { builtinThemes } from './themes/builtin'
 import { restoreCustomThemes } from './themes/persistence'
 
 // 注册所有内置主题
-themeRegistry.registerAll(builtinThemes)
+themeRegistry.registerAll(builtinThemes, { allowBuiltinOverwrite: true })
 // 恢复之前导入的自定义主题
 restoreCustomThemes()
 

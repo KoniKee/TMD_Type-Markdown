@@ -8,9 +8,11 @@
  * - 完整的主题验证
  */
 
-export { themeRegistry } from './registry';
-export { importThemeFromYaml, importThemeFromFile, parseThemeYaml } from './yamlLoader';
-export { validateThemeRaw } from './validator';
+import { builtinThemes } from './builtin';
+
+export { themeRegistry, isBuiltinThemeId } from './registry';
+export { importThemeFromYaml, importThemeFromFile, parseThemeYaml, filenameToId } from './yamlLoader';
+export { validateThemeRaw, isValidThemeId, THEME_VARIABLE_KEYS } from './validator';
 export { generateThemeCss } from './cssGenerator';
 export { builtinThemes } from './builtin';
 
@@ -25,8 +27,5 @@ export type {
 
 export { REQUIRED_VARIABLES } from './types';
 
-/** 内置主题 ID 列表 */
-export const BUILTIN_THEME_IDS = [
-  'tian-qing', 'chen-guang', 'hu-po', 'na-tie',
-  'mo-ye', 'xing-yun', 'ji-guang', 'zi-teng',
-] as const;
+/** 内置主题 ID 列表（从内置主题定义派生，避免硬编码漂移） */
+export const BUILTIN_THEME_IDS: readonly string[] = builtinThemes.map((theme) => theme.id);
