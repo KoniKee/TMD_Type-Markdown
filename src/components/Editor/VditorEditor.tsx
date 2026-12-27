@@ -101,6 +101,252 @@ function countPlainText(md: string): number {
   return text.length;
 }
 
+// ============================================
+// Vditor IR 撤销/重做后的光标恢复
+// ============================================
+// Vditor 3.11.2 的 undo 会整块替换 .vditor-reset 的 innerHTML，并用快照里的 <wbr> 恢复选区；
+// 在 IR 代码块中，快照里的 <wbr> 可能停留在代码块开头，导致撤销后光标跳回块首。
+// 这里在 undo/redo 前后按代码块源码文本内的偏移映射光标，只干预 IR 代码块内的选区。
+
+const IR_CODE_BLOCK_SELECTOR = '.vditor-ir__node[data-type="code-block"]';
+const IR_CODE_SOURCE_SELECTOR = 'pre.vditor-ir__marker--pre';
+
+interface IrUndoTextRecord {
+  node: Text;
+  start: number;
+  end: number;
+}
+
+interface IrUndoTextDiff {
+  oldChangeStart: number;
+  oldChangeEnd: number;
+  newChangeStart: number;
+  newChangeEnd: number;
+  oldSegmentLength: number;
+  newSegmentLength: number;
+}
+
+interface IrCodeBlockUndoSnapshot {
+  codeTexts: string[];
+  caretBlockIndex: number;
+  startOffset: number;
+  endOffset: number;
+  collapsed: boolean;
+}
+
+interface IrTextPosition {
+  node: Node;
+  offset: number;
+}
+
+function getIrCodeBlockElements(root: HTMLElement): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>(IR_CODE_BLOCK_SELECTOR));
+}
+
+function getIrCodeSourceElement(codeBlock: HTMLElement): HTMLElement | null {
+  return codeBlock.querySelector<HTMLElement>(IR_CODE_SOURCE_SELECTOR);
+}
+
+function findClosestIrCodeBlock(node: Node, root: HTMLElement): HTMLElement | null {
+  const element = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
+  if (!element || !root.contains(element)) return null;
+  const codeBlock = element.closest(IR_CODE_BLOCK_SELECTOR) as HTMLElement | null;
+  return codeBlock && root.contains(codeBlock) ? codeBlock : null;
+}
+
+function getIrTextOffsetWithinElement(element: HTMLElement, container: Node, offset: number): number | null {
+  if (!element.contains(container)) return null;
+  try {
+    const range = document.createRange();
+    range.setStart(element, 0);
+    range.setEnd(container, offset);
+    return range.toString().length;
+  } catch {
+    return null;
+  }
+}
+
+function collectIrTextRecords(root: HTMLElement): { text: string; records: IrUndoTextRecord[] } {
+  const records: IrUndoTextRecord[] = [];
+  let text = '';
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let current = walker.nextNode();
+  while (current) {
+    const textNode = current as Text;
+    records.push({ node: textNode, start: text.length, end: text.length + textNode.data.length });
+    text += textNode.data;
+    current = walker.nextNode();
+  }
+  return { text, records };
+}
+
+function resolveIrTextPosition(root: HTMLElement, offset: number): IrTextPosition | null {
+  const { text, records } = collectIrTextRecords(root);
+  const clamped = Math.max(0, Math.min(offset, text.length));
+  if (records.length === 0) {
+    return { node: root.querySelector('code') || root, offset: 0 };
+  }
+  for (const record of records) {
+    if (clamped > record.start && clamped < record.end) {
+      return { node: record.node, offset: clamped - record.start };
+    }
+    if (clamped === record.end) {
+      return { node: record.node, offset: record.node.data.length };
+    }
+    if (clamped === record.start) {
+      return { node: record.node, offset: 0 };
+    }
+  }
+  const lastRecord = records[records.length - 1];
+  return { node: lastRecord.node, offset: lastRecord.node.data.length };
+}
+
+function diffIrUndoText(oldText: string, newText: string): IrUndoTextDiff | null {
+  if (oldText === newText) return null;
+  const maxPrefix = Math.min(oldText.length, newText.length);
+  let prefix = 0;
+  while (prefix < maxPrefix && oldText.charCodeAt(prefix) === newText.charCodeAt(prefix)) {
+    prefix++;
+  }
+  const maxSuffix = Math.min(oldText.length - prefix, newText.length - prefix);
+  let suffix = 0;
+  while (
+    suffix < maxSuffix &&
+    oldText.charCodeAt(oldText.length - 1 - suffix) === newText.charCodeAt(newText.length - 1 - suffix)
+  ) {
+    suffix++;
+  }
+  return {
+    oldChangeStart: prefix,
+    oldChangeEnd: oldText.length - suffix,
+    newChangeStart: prefix,
+    newChangeEnd: newText.length - suffix,
+    oldSegmentLength: oldText.length - suffix - prefix,
+    newSegmentLength: newText.length - suffix - prefix,
+  };
+}
+
+function mapIrUndoTextOffset(diff: IrUndoTextDiff, oldOffset: number, newTextLength: number): number {
+  const c = Math.max(0, oldOffset);
+  if (diff.oldSegmentLength === 0) {
+    // 新文本插入了内容（例如撤销删除）：光标随之后的文本右移
+    return c < diff.oldChangeStart ? c : Math.min(c + diff.newSegmentLength, newTextLength);
+  }
+  if (diff.newSegmentLength === 0) {
+    // 旧文本的一部分被删除（例如撤销输入）：光标落在删除区间起点
+    if (c <= diff.oldChangeStart) return c;
+    if (c <= diff.oldChangeEnd) return diff.newChangeStart;
+    return Math.max(0, c - diff.oldSegmentLength);
+  }
+  // 替换
+  if (c <= diff.oldChangeStart) return c;
+  if (c >= diff.oldChangeEnd) {
+    return Math.max(0, Math.min(c + diff.newSegmentLength - diff.oldSegmentLength, newTextLength));
+  }
+  return diff.newChangeStart;
+}
+
+function captureIrCodeBlockUndoSnapshot(vditorInternal: any): IrCodeBlockUndoSnapshot | null {
+  if (!vditorInternal || vditorInternal.currentMode !== 'ir') return null;
+  const root = vditorInternal.ir?.element as HTMLElement | null;
+  if (!root) return null;
+  const codeBlocks = getIrCodeBlockElements(root);
+  if (codeBlocks.length === 0) return null;
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0) return null;
+  const range = selection.getRangeAt(0);
+  if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
+  const startBlock = findClosestIrCodeBlock(range.startContainer, root);
+  const endBlock = findClosestIrCodeBlock(range.endContainer, root);
+  if (!startBlock || !endBlock) return null;
+  const startBlockIndex = codeBlocks.indexOf(startBlock);
+  const endBlockIndex = codeBlocks.indexOf(endBlock);
+  if (startBlockIndex < 0 || endBlockIndex !== startBlockIndex) return null;
+  const sourceElement = getIrCodeSourceElement(startBlock);
+  if (!sourceElement) return null;
+  if (!sourceElement.contains(range.startContainer) || !sourceElement.contains(range.endContainer)) return null;
+  const startOffset = getIrTextOffsetWithinElement(sourceElement, range.startContainer, range.startOffset);
+  const endOffset = range.collapsed
+    ? startOffset
+    : getIrTextOffsetWithinElement(sourceElement, range.endContainer, range.endOffset);
+  if (startOffset === null || endOffset === null) return null;
+  return {
+    codeTexts: codeBlocks.map((block) => {
+      const source = getIrCodeSourceElement(block);
+      return source ? (source.textContent ?? '') : '';
+    }),
+    caretBlockIndex: startBlockIndex,
+    startOffset,
+    endOffset,
+    collapsed: range.collapsed,
+  };
+}
+
+function restoreIrCodeBlockSelection(vditorInternal: any, snapshot: IrCodeBlockUndoSnapshot): void {
+  if (!vditorInternal || vditorInternal.currentMode !== 'ir') return;
+  const root = vditorInternal.ir?.element as HTMLElement | null;
+  if (!root) return;
+  const codeBlocks = getIrCodeBlockElements(root);
+  if (codeBlocks.length !== snapshot.codeTexts.length || codeBlocks.length === 0) return;
+  const sourceElements = codeBlocks.map((block) => getIrCodeSourceElement(block));
+  if (sourceElements.some((source) => !source)) return;
+  const oldTexts = snapshot.codeTexts;
+  const newTexts = sourceElements.map((source) => source!.textContent ?? '');
+  let targetIndex: number | null = null;
+  const caretIndex = snapshot.caretBlockIndex;
+  if (newTexts[caretIndex] !== oldTexts[caretIndex]) {
+    targetIndex = caretIndex;
+  } else {
+    for (let i = 0; i < newTexts.length; i++) {
+      if (newTexts[i] !== oldTexts[i]) {
+        targetIndex = i;
+        break;
+      }
+    }
+  }
+  if (targetIndex === null) return;
+  const diff = diffIrUndoText(oldTexts[targetIndex], newTexts[targetIndex]);
+  if (!diff) return;
+  let newStart: number;
+  let newEnd: number;
+  if (snapshot.collapsed || targetIndex !== caretIndex) {
+    // 光标停在本次撤销/重做实际改动的位置（删除区间起点，或恢复/替换文本末尾）
+    newStart = diff.newChangeEnd;
+    newEnd = newStart;
+  } else {
+    newStart = mapIrUndoTextOffset(diff, snapshot.startOffset, newTexts[targetIndex].length);
+    newEnd = mapIrUndoTextOffset(diff, snapshot.endOffset, newTexts[targetIndex].length);
+    if (newStart > newEnd) {
+      const swap = newStart;
+      newStart = newEnd;
+      newEnd = swap;
+    }
+  }
+  const targetSource = sourceElements[targetIndex]!;
+  const startPos = resolveIrTextPosition(targetSource, newStart);
+  if (!startPos) return;
+  const range = document.createRange();
+  try {
+    range.setStart(startPos.node, startPos.offset);
+    if (newEnd === newStart) {
+      range.collapse(true);
+    } else {
+      const endPos = resolveIrTextPosition(targetSource, newEnd);
+      if (endPos) {
+        range.setEnd(endPos.node, endPos.offset);
+      } else {
+        range.collapse(true);
+      }
+    }
+  } catch {
+    return;
+  }
+  const selection = window.getSelection();
+  if (!selection) return;
+  selection.removeAllRanges();
+  selection.addRange(range);
+}
+
 // 文件转 base64
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -2302,65 +2548,335 @@ const relativePath = `${imageDirectory}/${fileName}`;
         const vditorResetForScroll = containerRef.current?.querySelector('.vditor-ir .vditor-reset') as HTMLElement;
         const contentEl = containerRef.current?.querySelector('.vditor-content') as HTMLElement;
         
+        const FIXED_DISTANCE_FROM_BOTTOM = 120;
         let isUserInput = false;
+        let autoScrollRafId: number | null = null;
+
+        // 只读测量光标矩形，不向编辑器 DOM 插入临时节点（避免影响 Vditor 的 undo 快照/选区）
+        const measureCursorRect = (range: Range): DOMRect | null => {
+          const isValidRect = (rect: DOMRect | undefined | null): rect is DOMRect =>
+            !!rect && (rect.top !== 0 || rect.bottom !== 0 || rect.height !== 0);
+
+          const clientRects = range.getClientRects();
+          for (let i = 0; i < clientRects.length; i++) {
+            if (isValidRect(clientRects[i])) return clientRects[i];
+          }
+
+          const boundingRect = range.getBoundingClientRect();
+          if (isValidRect(boundingRect)) return boundingRect;
+
+          // 折叠选区在 <wbr> 等边界处可能拿到全 0 矩形：用相邻字符的只读 Range 兜底
+          if (range.collapsed && range.startContainer.nodeType === Node.TEXT_NODE) {
+            const textNode = range.startContainer;
+            const textLength = textNode.textContent?.length ?? 0;
+            if (textLength > 0) {
+              const neighborRange = document.createRange();
+              if (range.startOffset < textLength) {
+                neighborRange.setStart(textNode, range.startOffset);
+                neighborRange.setEnd(textNode, range.startOffset + 1);
+              } else {
+                neighborRange.setStart(textNode, range.startOffset - 1);
+                neighborRange.setEnd(textNode, range.startOffset);
+              }
+              const neighborRect = neighborRange.getBoundingClientRect();
+              if (isValidRect(neighborRect)) return neighborRect;
+            }
+          }
+
+          const startContainer = range.startContainer;
+          const parentElement = startContainer.nodeType === Node.ELEMENT_NODE
+            ? (startContainer as Element)
+            : startContainer.parentElement;
+          if (!parentElement) return null;
+          const parentRect = parentElement.getBoundingClientRect();
+          return isValidRect(parentRect) ? parentRect : null;
+        };
         
         const handleScroll = () => {
           if (!vditorResetForScroll || !contentEl || !isUserInput) return;
           
           const selection = window.getSelection();
-          if (!selection || selection.rangeCount === 0) return;
-          
-          const range = selection.getRangeAt(0);
-          let cursorRect = range.getBoundingClientRect();
-          
-          if (cursorRect.bottom === 0 && range.collapsed) {
-            const tempSpan = document.createElement('span');
-            tempSpan.textContent = '\u200B';
-            range.insertNode(tempSpan);
-            cursorRect = tempSpan.getBoundingClientRect();
-            tempSpan.remove();
+          if (!selection || selection.rangeCount === 0) {
+            isUserInput = false;
+            return;
           }
           
-          if (cursorRect.bottom === 0) return;
+          const range = selection.getRangeAt(0);
+          const cursorRect = measureCursorRect(range);
+          if (!cursorRect) {
+            isUserInput = false;
+            return;
+          }
           
           const containerRect = contentEl.getBoundingClientRect();
           const currentDistanceFromBottom = containerRect.bottom - cursorRect.bottom;
           
-          const fixedDistanceFromBottom = 120;
+          // 光标不在视口内或已在 120px 留白之外，不自动滚动
+          if (currentDistanceFromBottom < 0 || currentDistanceFromBottom >= FIXED_DISTANCE_FROM_BOTTOM) {
+            isUserInput = false;
+            return;
+          }
           
-          if (currentDistanceFromBottom < fixedDistanceFromBottom) {
-            const scrollAmount = fixedDistanceFromBottom - currentDistanceFromBottom;
-            vditorResetForScroll.scrollTop += scrollAmount;
+          const scrollAmount = Math.min(
+            Math.max(0, FIXED_DISTANCE_FROM_BOTTOM - currentDistanceFromBottom),
+            FIXED_DISTANCE_FROM_BOTTOM,
+          );
+          if (scrollAmount > 0) {
+            const maxScrollTop = Math.max(0, vditorResetForScroll.scrollHeight - vditorResetForScroll.clientHeight);
+            vditorResetForScroll.scrollTop = Math.min(vditorResetForScroll.scrollTop + scrollAmount, maxScrollTop);
           }
           
           isUserInput = false;
         };
         
-        // 监听键盘事件（用户输入时触发）
+        const scheduleAutoScroll = () => {
+          isUserInput = true;
+          if (autoScrollRafId !== null) {
+            cancelAnimationFrame(autoScrollRafId);
+          }
+          autoScrollRafId = requestAnimationFrame(() => {
+            autoScrollRafId = null;
+            handleScroll();
+          });
+        };
+
+        // 原生 input 事件：只对白名单 inputType 触发自动滚动
+        // Vditor 3.11.2 的 undo 直接重设 innerHTML 并调用 options.input，不会触发原生 input 事件
+        const AUTO_SCROLL_INPUT_TYPES = new Set([
+          'insertText',
+          'insertParagraph',
+          'insertLineBreak',
+          'insertCompositionText',
+          'insertFromComposition',
+          'insertReplacementText',
+          'insertFromPaste',
+          'insertFromPasteAsQuotation',
+          'insertFromYank',
+          'insertTranspose',
+        ]);
+        const handleNativeInput = (e: Event) => {
+          const inputType = (e as InputEvent).inputType;
+          if (!inputType || AUTO_SCROLL_INPUT_TYPES.has(inputType)) {
+            scheduleAutoScroll();
+          }
+        };
+
+        // 代码块内粘贴时 Vditor 直接改写 textContent，不触发原生 input 事件，单独监听 paste
+        const handlePaste = () => {
+          scheduleAutoScroll();
+        };
+
+        // 回车在 IR 模式下由 Vditor 拦截并直接操作 DOM，可能不触发原生 input 事件，用 keydown 兜底
+        // 忽略组合键与 IME，避免 Ctrl+Z 等快捷键被误判为用户输入
         const handleKeyDown = (e: KeyboardEvent) => {
-          // 只在用户输入字符时标记
-          if (e.key.length === 1 || e.key === 'Enter') {
-            isUserInput = true;
-            requestAnimationFrame(() => handleScroll());
+          if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+          if (e.key === 'Process' || e.key === 'Unidentified') return;
+          if (e.key === 'Enter') {
+            scheduleAutoScroll();
           }
         };
         
         if (vditorResetForScroll) {
+          vditorResetForScroll.addEventListener('input', handleNativeInput as EventListener);
+          vditorResetForScroll.addEventListener('paste', handlePaste as EventListener);
           vditorResetForScroll.addEventListener('keydown', handleKeyDown as EventListener);
         }
         
+        // 修复 Vditor 3.11.2 IR 撤销/重做相关问题：
+        // 1) undo/redo 后恢复代码块内光标（Vditor 快照里的 <wbr> 可能停留在代码块开头）
+        // 2) 中文输入法每次 compositionend 立即落一个独立撤销快照：Vditor 的 processAfterRender
+        //    用 undoDelay(800ms) 防抖，会清掉上一次定时器，把 800ms 内的多次上屏合并成一步；
+        //    英文连续键入仍沿用 Vditor 原有 undoDelay 分组，不改变其粒度
+        const vditorInternalForUndo = (vditor as any).vditor;
+        const undoManager = vditorInternalForUndo?.undo;
+        let originalUndoMethod: ((internalVditor?: any) => void) | null = null;
+        let originalRedoMethod: ((internalVditor?: any) => void) | null = null;
+        let originalAddToUndoStackMethod: ((internalVditor?: any) => void) | null = null;
+        let isManualUndoSnapshot = false;
+        let pendingImeTimerId: number | null = null;
+        let compositionStartTimerId: number | null = null;
+        let lastUndoMarkdown: string | null = null;
+
+        const getCurrentIrMarkdown = (internalVditor: any): string | null => {
+          try {
+            if (!internalVditor || internalVditor.currentMode !== 'ir') return null;
+            const lute = internalVditor.lute;
+            const root = internalVditor.ir?.element as HTMLElement | null;
+            if (!lute || typeof lute.VditorIRDOM2Md !== 'function' || !root) return null;
+            return lute.VditorIRDOM2Md(root.innerHTML) as string;
+          } catch {
+            return null;
+          }
+        };
+
+        const refreshLastUndoMarkdown = (internalVditor: any) => {
+          const markdown = getCurrentIrMarkdown(internalVditor);
+          if (markdown !== null) {
+            lastUndoMarkdown = markdown;
+          }
+        };
+
+        const manualAddUndoSnapshot = (internalVditor: any) => {
+          if (!undoManager || !internalVditor || internalVditor.currentMode !== 'ir') return;
+          isManualUndoSnapshot = true;
+          try {
+            undoManager.addToUndoStack(internalVditor);
+          } finally {
+            isManualUndoSnapshot = false;
+          }
+        };
+
+        // 仅在内容确实相对上次快照发生变化（或撤销栈为空、需要建立初始快照）时落快照，
+        // 避免仅移动光标时因 Vditor 快照内 <wbr> 位置变化而产生“空撤销步”
+        const flushImeUndoSnapshot = (internalVditor: any): boolean => {
+          if (!undoManager || !internalVditor || internalVditor.currentMode !== 'ir') return false;
+          const stack = internalVditor.undo?.ir?.undoStack;
+          const stackLength = Array.isArray(stack) ? stack.length : 0;
+          const markdown = getCurrentIrMarkdown(internalVditor);
+          const contentChanged = markdown === null || lastUndoMarkdown === null || markdown !== lastUndoMarkdown;
+          if (!contentChanged && stackLength > 0) return false;
+          manualAddUndoSnapshot(internalVditor);
+          return true;
+        };
+
+        lastUndoMarkdown = getCurrentIrMarkdown(vditorInternalForUndo);
+
+        if (undoManager && typeof undoManager.undo === 'function' && typeof undoManager.redo === 'function') {
+          originalUndoMethod = undoManager.undo;
+          originalRedoMethod = undoManager.redo;
+          const boundUndo = originalUndoMethod!.bind(undoManager);
+          const boundRedo = originalRedoMethod!.bind(undoManager);
+          undoManager.undo = (internalVditor: any) => {
+            const snapshot = captureIrCodeBlockUndoSnapshot(internalVditor);
+            const result = boundUndo(internalVditor);
+            if (snapshot) {
+              restoreIrCodeBlockSelection(internalVditor, snapshot);
+            }
+            refreshLastUndoMarkdown(internalVditor);
+            return result;
+          };
+          undoManager.redo = (internalVditor: any) => {
+            const snapshot = captureIrCodeBlockUndoSnapshot(internalVditor);
+            const result = boundRedo(internalVditor);
+            if (snapshot) {
+              restoreIrCodeBlockSelection(internalVditor, snapshot);
+            }
+            refreshLastUndoMarkdown(internalVditor);
+            return result;
+          };
+        }
+
+        if (undoManager && typeof undoManager.addToUndoStack === 'function') {
+          originalAddToUndoStackMethod = undoManager.addToUndoStack;
+          undoManager.addToUndoStack = (internalVditor: any) => {
+            // IME 提交时已手动落过快照：跳过该次提交对应的 Vditor 防抖定时器稍后重复落快照；
+            // 若期间又有新的普通输入重置了定时器（timerId 变化），则放行新的定时器快照
+            if (!isManualUndoSnapshot && pendingImeTimerId !== null) {
+              const currentTimerId = internalVditor?.ir?.processTimeoutId;
+              if (typeof currentTimerId === 'number' && currentTimerId === pendingImeTimerId) {
+                pendingImeTimerId = null;
+                return;
+              }
+              pendingImeTimerId = null;
+            }
+            const result = originalAddToUndoStackMethod!.call(undoManager, internalVditor);
+            refreshLastUndoMarkdown(internalVditor);
+            return result;
+          };
+        }
+
+        const handleCompositionStart = () => {
+          const internal = (vditor as any).vditor;
+          if (!internal || internal.currentMode !== 'ir') return;
+          const timerId = internal.ir?.processTimeoutId;
+          compositionStartTimerId = typeof timerId === 'number' ? timerId : null;
+          // 在输入法开始组合前，先把之前尚未落盘的普通编辑（如连续英文键入/粘贴）单独收为一步，
+          // 避免紧随其后的 IME 上屏与之前的编辑合并
+          const flushed = flushImeUndoSnapshot(internal);
+          if (flushed && compositionStartTimerId !== null) {
+            pendingImeTimerId = compositionStartTimerId;
+          }
+        };
+
+        const handleCompositionEnd = () => {
+          const internal = (vditor as any).vditor;
+          if (!internal || internal.currentMode !== 'ir') {
+            compositionStartTimerId = null;
+            return;
+          }
+          const timerId = internal.ir?.processTimeoutId;
+          const currentTimerId = typeof timerId === 'number' ? timerId : null;
+          const flushed = flushImeUndoSnapshot(internal);
+          // 每次上屏都立即成为独立撤销步；同时标记该次提交对应的防抖定时器稍后跳过重复快照
+          if (currentTimerId !== null && (currentTimerId !== compositionStartTimerId || flushed)) {
+            pendingImeTimerId = currentTimerId;
+          } else if (flushed && compositionStartTimerId !== null) {
+            pendingImeTimerId = compositionStartTimerId;
+          }
+          compositionStartTimerId = null;
+        };
+
+        if (vditorResetForScroll) {
+          vditorResetForScroll.addEventListener('compositionstart', handleCompositionStart as EventListener);
+          vditorResetForScroll.addEventListener('compositionend', handleCompositionEnd as EventListener);
+        }
+
+        // 项目快捷键说明把 Ctrl+Shift+Z 标为重做，但 Vditor 默认只绑定了 Ctrl+Y；在 IR 编辑器内补齐
+        const handleRedoShiftZ = (e: KeyboardEvent) => {
+          if (e.isComposing || !(e.ctrlKey || e.metaKey) || e.altKey || !e.shiftKey) return;
+          if (e.code !== 'KeyZ' && e.key.toLowerCase() !== 'z') return;
+          const target = e.target as Node | null;
+          if (!vditorResetForScroll || (target && target !== vditorResetForScroll && !vditorResetForScroll.contains(target))) {
+            return;
+          }
+          const internal = (vditor as any).vditor;
+          const manager = internal?.undo;
+          if (!internal || internal.currentMode !== 'ir' || !manager || typeof manager.redo !== 'function') return;
+          e.preventDefault();
+          e.stopPropagation();
+          manager.redo(internal);
+        };
+        if (vditorResetForScroll) {
+          vditorResetForScroll.addEventListener('keydown', handleRedoShiftZ as EventListener);
+        }
+
         // 保存引用以便清理
         (vditorRef.current as any)._imageObserver = imageObserver;
+        (vditorRef.current as any)._handleNativeInput = handleNativeInput;
+        (vditorRef.current as any)._handlePaste = handlePaste;
         (vditorRef.current as any)._handleKeyDown = handleKeyDown;
         (vditorRef.current as any)._vditorReset = vditorResetForScroll;
+        (vditorRef.current as any)._undoManager = undoManager;
+        (vditorRef.current as any)._originalUndoMethod = originalUndoMethod;
+        (vditorRef.current as any)._originalRedoMethod = originalRedoMethod;
+        (vditorRef.current as any)._originalAddToUndoStackMethod = originalAddToUndoStackMethod;
+        (vditorRef.current as any)._compositionStartHandler = handleCompositionStart;
+        (vditorRef.current as any)._compositionEndHandler = handleCompositionEnd;
+        (vditorRef.current as any)._redoShiftZHandler = handleRedoShiftZ;
+        (vditorRef.current as any)._cancelAutoScrollRaf = () => {
+          if (autoScrollRafId !== null) {
+            cancelAnimationFrame(autoScrollRafId);
+            autoScrollRafId = null;
+          }
+        };
       },
     });
 
     return () => {
       if (vditorRef.current) {
         const imageObserver = (vditorRef.current as any)._imageObserver;
+        const handleNativeInput = (vditorRef.current as any)._handleNativeInput;
+        const handlePaste = (vditorRef.current as any)._handlePaste;
         const handleKeyDown = (vditorRef.current as any)._handleKeyDown;
         const vditorReset = (vditorRef.current as any)._vditorReset;
+        const undoManager = (vditorRef.current as any)._undoManager;
+        const originalUndoMethod = (vditorRef.current as any)._originalUndoMethod;
+        const originalRedoMethod = (vditorRef.current as any)._originalRedoMethod;
+        const originalAddToUndoStackMethod = (vditorRef.current as any)._originalAddToUndoStackMethod;
+        const compositionStartHandler = (vditorRef.current as any)._compositionStartHandler;
+        const compositionEndHandler = (vditorRef.current as any)._compositionEndHandler;
+        const redoShiftZHandler = (vditorRef.current as any)._redoShiftZHandler;
+        const cancelAutoScrollRaf = (vditorRef.current as any)._cancelAutoScrollRaf;
         const tabKeydownHandler = (vditorRef.current as any)._tabKeydownHandler;
         const tocClickHandler = (vditorRef.current as any)._tocClickHandler;
         const tocClickTarget = (vditorRef.current as any)._tocClickTarget;
@@ -2407,8 +2923,21 @@ const relativePath = `${imageDirectory}/${fileName}`;
             el.removeEventListener('scroll', scrollPositionHandler);
           });
         }
-        if (handleKeyDown && vditorReset) {
-          vditorReset.removeEventListener('keydown', handleKeyDown);
+        if (undoManager) {
+          if (originalUndoMethod) undoManager.undo = originalUndoMethod;
+          if (originalRedoMethod) undoManager.redo = originalRedoMethod;
+          if (originalAddToUndoStackMethod) undoManager.addToUndoStack = originalAddToUndoStackMethod;
+        }
+        if (cancelAutoScrollRaf) {
+          cancelAutoScrollRaf();
+        }
+        if (vditorReset) {
+          if (handleKeyDown) vditorReset.removeEventListener('keydown', handleKeyDown);
+          if (handleNativeInput) vditorReset.removeEventListener('input', handleNativeInput);
+          if (handlePaste) vditorReset.removeEventListener('paste', handlePaste);
+          if (compositionStartHandler) vditorReset.removeEventListener('compositionstart', compositionStartHandler);
+          if (compositionEndHandler) vditorReset.removeEventListener('compositionend', compositionEndHandler);
+          if (redoShiftZHandler) vditorReset.removeEventListener('keydown', redoShiftZHandler);
         }
         if (tabKeydownHandler && containerRef.current) {
           containerRef.current.removeEventListener('keydown', tabKeydownHandler, true);
