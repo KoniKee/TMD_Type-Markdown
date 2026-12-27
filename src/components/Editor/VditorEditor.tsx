@@ -2302,65 +2302,163 @@ const relativePath = `${imageDirectory}/${fileName}`;
         const vditorResetForScroll = containerRef.current?.querySelector('.vditor-ir .vditor-reset') as HTMLElement;
         const contentEl = containerRef.current?.querySelector('.vditor-content') as HTMLElement;
         
+        const FIXED_DISTANCE_FROM_BOTTOM = 120;
         let isUserInput = false;
+        let autoScrollRafId: number | null = null;
+
+        // 只读测量光标矩形，不向编辑器 DOM 插入临时节点（避免影响 Vditor 的 undo 快照/选区）
+        const measureCursorRect = (range: Range): DOMRect | null => {
+          const isValidRect = (rect: DOMRect | undefined | null): rect is DOMRect =>
+            !!rect && (rect.top !== 0 || rect.bottom !== 0 || rect.height !== 0);
+
+          const clientRects = range.getClientRects();
+          for (let i = 0; i < clientRects.length; i++) {
+            if (isValidRect(clientRects[i])) return clientRects[i];
+          }
+
+          const boundingRect = range.getBoundingClientRect();
+          if (isValidRect(boundingRect)) return boundingRect;
+
+          // 折叠选区在 <wbr> 等边界处可能拿到全 0 矩形：用相邻字符的只读 Range 兜底
+          if (range.collapsed && range.startContainer.nodeType === Node.TEXT_NODE) {
+            const textNode = range.startContainer;
+            const textLength = textNode.textContent?.length ?? 0;
+            if (textLength > 0) {
+              const neighborRange = document.createRange();
+              if (range.startOffset < textLength) {
+                neighborRange.setStart(textNode, range.startOffset);
+                neighborRange.setEnd(textNode, range.startOffset + 1);
+              } else {
+                neighborRange.setStart(textNode, range.startOffset - 1);
+                neighborRange.setEnd(textNode, range.startOffset);
+              }
+              const neighborRect = neighborRange.getBoundingClientRect();
+              if (isValidRect(neighborRect)) return neighborRect;
+            }
+          }
+
+          const startContainer = range.startContainer;
+          const parentElement = startContainer.nodeType === Node.ELEMENT_NODE
+            ? (startContainer as Element)
+            : startContainer.parentElement;
+          if (!parentElement) return null;
+          const parentRect = parentElement.getBoundingClientRect();
+          return isValidRect(parentRect) ? parentRect : null;
+        };
         
         const handleScroll = () => {
           if (!vditorResetForScroll || !contentEl || !isUserInput) return;
           
           const selection = window.getSelection();
-          if (!selection || selection.rangeCount === 0) return;
-          
-          const range = selection.getRangeAt(0);
-          let cursorRect = range.getBoundingClientRect();
-          
-          if (cursorRect.bottom === 0 && range.collapsed) {
-            const tempSpan = document.createElement('span');
-            tempSpan.textContent = '\u200B';
-            range.insertNode(tempSpan);
-            cursorRect = tempSpan.getBoundingClientRect();
-            tempSpan.remove();
+          if (!selection || selection.rangeCount === 0) {
+            isUserInput = false;
+            return;
           }
           
-          if (cursorRect.bottom === 0) return;
+          const range = selection.getRangeAt(0);
+          const cursorRect = measureCursorRect(range);
+          if (!cursorRect) {
+            isUserInput = false;
+            return;
+          }
           
           const containerRect = contentEl.getBoundingClientRect();
           const currentDistanceFromBottom = containerRect.bottom - cursorRect.bottom;
           
-          const fixedDistanceFromBottom = 120;
+          // 光标不在视口内或已在 120px 留白之外，不自动滚动
+          if (currentDistanceFromBottom < 0 || currentDistanceFromBottom >= FIXED_DISTANCE_FROM_BOTTOM) {
+            isUserInput = false;
+            return;
+          }
           
-          if (currentDistanceFromBottom < fixedDistanceFromBottom) {
-            const scrollAmount = fixedDistanceFromBottom - currentDistanceFromBottom;
-            vditorResetForScroll.scrollTop += scrollAmount;
+          const scrollAmount = Math.min(
+            Math.max(0, FIXED_DISTANCE_FROM_BOTTOM - currentDistanceFromBottom),
+            FIXED_DISTANCE_FROM_BOTTOM,
+          );
+          if (scrollAmount > 0) {
+            const maxScrollTop = Math.max(0, vditorResetForScroll.scrollHeight - vditorResetForScroll.clientHeight);
+            vditorResetForScroll.scrollTop = Math.min(vditorResetForScroll.scrollTop + scrollAmount, maxScrollTop);
           }
           
           isUserInput = false;
         };
         
-        // 监听键盘事件（用户输入时触发）
+        const scheduleAutoScroll = () => {
+          isUserInput = true;
+          if (autoScrollRafId !== null) {
+            cancelAnimationFrame(autoScrollRafId);
+          }
+          autoScrollRafId = requestAnimationFrame(() => {
+            autoScrollRafId = null;
+            handleScroll();
+          });
+        };
+
+        // 原生 input 事件：只对白名单 inputType 触发自动滚动
+        // Vditor 3.11.2 的 undo 直接重设 innerHTML 并调用 options.input，不会触发原生 input 事件
+        const AUTO_SCROLL_INPUT_TYPES = new Set([
+          'insertText',
+          'insertParagraph',
+          'insertLineBreak',
+          'insertCompositionText',
+          'insertFromComposition',
+          'insertReplacementText',
+          'insertFromPaste',
+          'insertFromPasteAsQuotation',
+          'insertFromYank',
+          'insertTranspose',
+        ]);
+        const handleNativeInput = (e: Event) => {
+          const inputType = (e as InputEvent).inputType;
+          if (!inputType || AUTO_SCROLL_INPUT_TYPES.has(inputType)) {
+            scheduleAutoScroll();
+          }
+        };
+
+        // 代码块内粘贴时 Vditor 直接改写 textContent，不触发原生 input 事件，单独监听 paste
+        const handlePaste = () => {
+          scheduleAutoScroll();
+        };
+
+        // 回车在 IR 模式下由 Vditor 拦截并直接操作 DOM，可能不触发原生 input 事件，用 keydown 兜底
+        // 忽略组合键与 IME，避免 Ctrl+Z 等快捷键被误判为用户输入
         const handleKeyDown = (e: KeyboardEvent) => {
-          // 只在用户输入字符时标记
-          if (e.key.length === 1 || e.key === 'Enter') {
-            isUserInput = true;
-            requestAnimationFrame(() => handleScroll());
+          if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+          if (e.key === 'Process' || e.key === 'Unidentified') return;
+          if (e.key === 'Enter') {
+            scheduleAutoScroll();
           }
         };
         
         if (vditorResetForScroll) {
+          vditorResetForScroll.addEventListener('input', handleNativeInput as EventListener);
+          vditorResetForScroll.addEventListener('paste', handlePaste as EventListener);
           vditorResetForScroll.addEventListener('keydown', handleKeyDown as EventListener);
         }
         
         // 保存引用以便清理
         (vditorRef.current as any)._imageObserver = imageObserver;
+        (vditorRef.current as any)._handleNativeInput = handleNativeInput;
+        (vditorRef.current as any)._handlePaste = handlePaste;
         (vditorRef.current as any)._handleKeyDown = handleKeyDown;
         (vditorRef.current as any)._vditorReset = vditorResetForScroll;
+        (vditorRef.current as any)._cancelAutoScrollRaf = () => {
+          if (autoScrollRafId !== null) {
+            cancelAnimationFrame(autoScrollRafId);
+            autoScrollRafId = null;
+          }
+        };
       },
     });
 
     return () => {
       if (vditorRef.current) {
         const imageObserver = (vditorRef.current as any)._imageObserver;
+        const handleNativeInput = (vditorRef.current as any)._handleNativeInput;
+        const handlePaste = (vditorRef.current as any)._handlePaste;
         const handleKeyDown = (vditorRef.current as any)._handleKeyDown;
         const vditorReset = (vditorRef.current as any)._vditorReset;
+        const cancelAutoScrollRaf = (vditorRef.current as any)._cancelAutoScrollRaf;
         const tabKeydownHandler = (vditorRef.current as any)._tabKeydownHandler;
         const tocClickHandler = (vditorRef.current as any)._tocClickHandler;
         const tocClickTarget = (vditorRef.current as any)._tocClickTarget;
@@ -2407,8 +2505,13 @@ const relativePath = `${imageDirectory}/${fileName}`;
             el.removeEventListener('scroll', scrollPositionHandler);
           });
         }
-        if (handleKeyDown && vditorReset) {
-          vditorReset.removeEventListener('keydown', handleKeyDown);
+        if (cancelAutoScrollRaf) {
+          cancelAutoScrollRaf();
+        }
+        if (vditorReset) {
+          if (handleKeyDown) vditorReset.removeEventListener('keydown', handleKeyDown);
+          if (handleNativeInput) vditorReset.removeEventListener('input', handleNativeInput);
+          if (handlePaste) vditorReset.removeEventListener('paste', handlePaste);
         }
         if (tabKeydownHandler && containerRef.current) {
           containerRef.current.removeEventListener('keydown', tabKeydownHandler, true);
