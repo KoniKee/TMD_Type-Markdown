@@ -22,23 +22,34 @@ function App() {
         try {
           const { invoke } = await import('@tauri-apps/api/core');
           const { readTextFile } = await import('@tauri-apps/plugin-fs');
-          const pendingFile = await invoke<string | null>('get_pending_file');
-          if (pendingFile) {
-            const content = await readTextFile(pendingFile);
-            useEditorStore.getState().openDocument(`file://${pendingFile}`, content, false);
+          const pendingFiles = await invoke<string[]>('get_pending_files');
+          if (pendingFiles.length > 0) {
+            const { openDocument } = useEditorStore.getState();
+            let lastOpenedFile: string | null = null;
+            for (const pendingFile of pendingFiles) {
+              try {
+                const content = await readTextFile(pendingFile);
+                openDocument(`file://${pendingFile}`, content, false);
+                lastOpenedFile = pendingFile;
+              } catch (err) {
+                console.error('处理待打开文件失败:', err);
+              }
+            }
             useFileStore.getState().clearAll();
 
-            const dirPath = pendingFile.replace(/[/\\][^/\\]+$/, '');
-            const normalizedDirPath = dirPath.replace(/[/\\]+$/, '');
-            if (normalizedDirPath) {
-              const folderName = normalizedDirPath.split(/[/\\]/).pop() || normalizedDirPath;
-              useFileStore.getState().setRootPath(folderName);
-              useFileStore.getState().setRootHandle(normalizedDirPath as any);
-              const tree = await readDirectoryTauri(normalizedDirPath);
-              useFileStore.getState().setFileTree(tree);
+            if (lastOpenedFile) {
+              const dirPath = lastOpenedFile.replace(/[/\\][^/\\]+$/, '');
+              const normalizedDirPath = dirPath.replace(/[/\\]+$/, '');
+              if (normalizedDirPath) {
+                const folderName = normalizedDirPath.split(/[/\\]/).pop() || normalizedDirPath;
+                useFileStore.getState().setRootPath(folderName);
+                useFileStore.getState().setRootHandle(normalizedDirPath as any);
+                const tree = await readDirectoryTauri(normalizedDirPath);
+                useFileStore.getState().setFileTree(tree);
+              }
             }
 
-            await invoke('clear_pending_file');
+            await invoke('clear_pending_files');
             (window as any).__PENDING_PROCESSED__ = true;
           }
         } catch (err) {
@@ -418,8 +429,10 @@ function App() {
           }
         };
 
-        unlisten = await listen<string>('file-open', async (event) => {
-          await openFile(event.payload);
+        // 串行处理连续到达的打开请求，避免多文件参数并发打开时激活顺序错乱
+        let openQueue: Promise<void> = Promise.resolve();
+        unlisten = await listen<string>('file-open', (event) => {
+          openQueue = openQueue.then(() => openFile(event.payload));
         });
 
         const newWindowFile = (window as any).__NEW_WINDOW_FILE__;
@@ -435,10 +448,12 @@ function App() {
         }
 
         if (!(window as any).__PENDING_PROCESSED__) {
-          const pendingFile = await invoke<string | null>('get_pending_file');
-          if (pendingFile) {
+          const pendingFiles = await invoke<string[]>('get_pending_files');
+          for (const pendingFile of pendingFiles) {
             await openFile(pendingFile);
-            await invoke('clear_pending_file');
+          }
+          if (pendingFiles.length > 0) {
+            await invoke('clear_pending_files');
           }
         }
       } catch (err) {
