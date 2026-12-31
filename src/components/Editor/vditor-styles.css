@@ -53,7 +53,7 @@
 .vditor .vditor-sv,
 .vditor .vditor-content,
 .vditor .vditor-ir pre.vditor-reset,
-.vditor .vditor-sv pre.vditor-reset,
+.vditor .vditor-sv.vditor-reset,
 .vditor-panel {
   background-color: var(--editor-bg) !important;
 }
@@ -70,7 +70,7 @@
 
 /* 编辑区文字颜色 */
 .vditor .vditor-ir pre.vditor-reset,
-.vditor .vditor-sv pre.vditor-reset,
+.vditor .vditor-sv.vditor-reset,
 .vditor .vditor-content .vditor-reset {
   color: var(--editor-text) !important;
 }
@@ -148,15 +148,68 @@
    引用块样式
    ============================================ */
 
-.vditor .vditor-ir pre.vditor-reset blockquote,
-.vditor .vditor-sv pre.vditor-reset blockquote,
-.vditor .vditor-content .vditor-reset blockquote {
+.vditor .vditor-ir pre.vditor-reset blockquote:not(.callout):not(.alert),
+.vditor .vditor-content .vditor-reset blockquote:not(.callout):not(.alert) {
+  display: block !important;
+  flex-direction: initial !important;
   border-left: 4px solid var(--accent-500) !important;
   background-color: var(--editor-quote-bg) !important;
   color: var(--editor-text-secondary) !important;
   padding: 8px 16px !important;
   margin: 16px 0 !important;
   border-radius: 0 4px 4px 0 !important;
+}
+
+/* 适配 Vditor 4.0.1 普通引用的新样式：隐藏原生 ::before 竖条，恢复原有引用视觉 */
+.vditor .vditor-ir pre.vditor-reset blockquote:not(.callout):not(.alert)::before,
+.vditor .vditor-content .vditor-reset blockquote:not(.callout):not(.alert)::before {
+  display: none !important;
+  content: none !important;
+}
+
+.vditor .vditor-ir pre.vditor-reset blockquote:not(.callout):not(.alert) > p,
+.vditor .vditor-content .vditor-reset blockquote:not(.callout):not(.alert) > p {
+  padding: 0 !important;
+  margin-top: 0 !important;
+  margin-bottom: 16px !important;
+  line-height: inherit !important;
+  border-radius: 0 !important;
+}
+
+.vditor .vditor-ir pre.vditor-reset blockquote:not(.callout):not(.alert) > p:last-child,
+.vditor .vditor-content .vditor-reset blockquote:not(.callout):not(.alert) > p:last-child {
+  margin-bottom: 0 !important;
+}
+
+/* 适配 Vditor 4.0.1 原生 blockquote:not(.callout) 对 Alerts 的残留影响（flex/竖条/子段落样式） */
+.vditor .vditor-reset blockquote.alert {
+  display: block !important;
+  flex-direction: initial !important;
+  color: var(--editor-text-secondary) !important;
+}
+
+.vditor .vditor-reset blockquote.alert::before {
+  background-color: transparent !important;
+  bottom: auto !important;
+  border-radius: 0 !important;
+}
+
+/* IR 编辑区的 Alerts 图标由首段 p 的 ::before/背景图提供，隐藏原生引用竖条 */
+.vditor .vditor-ir pre.vditor-reset > blockquote.alert::before {
+  display: none !important;
+  content: none !important;
+}
+
+.vditor .vditor-reset blockquote.alert > p {
+  padding: 0;
+  margin-top: 0;
+  margin-bottom: 16px;
+  line-height: inherit;
+  border-radius: 0;
+}
+
+.vditor .vditor-reset blockquote.alert > p:last-child {
+  margin-bottom: 0;
 }
 
 /* ============================================
@@ -186,7 +239,7 @@
    ============================================ */
 
 .vditor .vditor-ir pre.vditor-reset,
-.vditor .vditor-sv {
+.vditor .vditor-sv.vditor-reset {
   padding-bottom: 50vh !important;
   min-height: 100% !important;
 }
@@ -199,6 +252,24 @@
   box-sizing: border-box !important;
 }
 
+/* Vditor 4.0.0+ SV 模式为 textarea，适配边框、背景、缩放与内边距 */
+.vditor .vditor-sv.vditor-reset {
+  border: 0 !important;
+  resize: none !important;
+  outline: none !important;
+  box-sizing: border-box !important;
+  background-color: var(--editor-bg) !important;
+  color: var(--editor-text) !important;
+}
+
+.vditor .vditor-sv.vditor-reset:focus {
+  background-color: var(--editor-bg) !important;
+}
+
+.vditor .vditor-sv.vditor-reset::placeholder {
+  color: var(--editor-text-secondary) !important;
+}
+
 .vditor .vditor-content {
   scroll-padding-bottom: 40vh !important;
 }
@@ -207,21 +278,25 @@
    滚动条样式 - 使用CSS变量
    ============================================ */
 
-.vditor .vditor-content::-webkit-scrollbar {
+.vditor .vditor-content::-webkit-scrollbar,
+.vditor .vditor-sv.vditor-reset::-webkit-scrollbar {
   width: 12px !important;
 }
 
-.vditor .vditor-content::-webkit-scrollbar-track {
+.vditor .vditor-content::-webkit-scrollbar-track,
+.vditor .vditor-sv.vditor-reset::-webkit-scrollbar-track {
   background: var(--scrollbar-track) !important;
 }
 
-.vditor .vditor-content::-webkit-scrollbar-thumb {
+.vditor .vditor-content::-webkit-scrollbar-thumb,
+.vditor .vditor-sv.vditor-reset::-webkit-scrollbar-thumb {
   background: var(--scrollbar-thumb) !important;
   border-radius: 6px !important;
   border: 3px solid var(--scrollbar-track) !important;
 }
 
-.vditor .vditor-content::-webkit-scrollbar-thumb:hover {
+.vditor .vditor-content::-webkit-scrollbar-thumb:hover,
+.vditor .vditor-sv.vditor-reset::-webkit-scrollbar-thumb:hover {
   background: var(--editor-text-secondary) !important;
 }
 
@@ -230,7 +305,6 @@
    ============================================ */
 
 .vditor .vditor-ir pre.vditor-reset table,
-.vditor .vditor-sv pre.vditor-reset table,
 .vditor .vditor-content .vditor-reset table {
   width: 100% !important;
   table-layout: auto !important;
@@ -238,13 +312,11 @@
 }
 
 .vditor .vditor-ir pre.vditor-reset table th,
-.vditor .vditor-sv pre.vditor-reset table th,
 .vditor .vditor-content .vditor-reset table th {
   white-space: nowrap !important;
 }
 
 .vditor .vditor-ir pre.vditor-reset table td,
-.vditor .vditor-sv pre.vditor-reset table td,
 .vditor .vditor-content .vditor-reset table td {
   word-wrap: break-word !important;
   word-break: break-word !important;
@@ -439,14 +511,12 @@
    ============================================ */
 
 .vditor .vditor-ir pre.vditor-reset code,
-.vditor .vditor-sv pre.vditor-reset code,
 .vditor .vditor-wysiwyg pre.vditor-reset code {
   font-size: 1em !important;
 }
 
 /* 行内代码 */
 .vditor .vditor-ir pre.vditor-reset code:not(.hljs),
-.vditor .vditor-sv pre.vditor-reset code:not(.hljs),
 .vditor .vditor-wysiwyg pre.vditor-reset code:not(.hljs) {
   background-color: var(--code-inline-bg) !important;
   color: var(--code-inline-text) !important;
@@ -456,7 +526,6 @@
 
 /* 多行代码块背景 */
 .vditor .vditor-ir pre.vditor-reset pre code.hljs,
-.vditor .vditor-sv pre.vditor-reset pre code.hljs,
 .vditor .vditor-wysiwyg pre.vditor-reset pre code.hljs {
   background-color: var(--code-block-bg) !important;
 }
@@ -479,7 +548,6 @@
 
 /* 代码块文字颜色 */
 .vditor .vditor-ir pre.vditor-reset pre code.hljs,
-.vditor .vditor-sv pre.vditor-reset pre code.hljs,
 .vditor .vditor-wysiwyg pre.vditor-reset pre code.hljs,
 .vditor .vditor-ir pre.vditor-reset .vditor-ir__marker--pre pre code,
 .vditor .vditor-ir pre.vditor-reset .vditor-ir__preview pre code {
@@ -488,7 +556,6 @@
 
 /* 代码块容器背景和边框 */
 .vditor .vditor-ir pre.vditor-reset pre,
-.vditor .vditor-sv pre.vditor-reset pre,
 .vditor .vditor-wysiwyg pre.vditor-reset pre {
   background-color: var(--code-block-container-bg) !important;
   border: 1px solid var(--editor-border) !important;
@@ -607,16 +674,20 @@
   max-width: 750px !important;
 }
 
-.editor-width-full .vditor-sv pre.vditor-reset {
+.editor-width-full .vditor-sv.vditor-reset {
   max-width: 100% !important;
 }
 
-.editor-width-wide .vditor-sv pre.vditor-reset {
+.editor-width-wide .vditor-sv.vditor-reset {
   max-width: 960px !important;
+  margin-left: auto !important;
+  margin-right: auto !important;
 }
 
-.editor-width-normal .vditor-sv pre.vditor-reset {
+.editor-width-normal .vditor-sv.vditor-reset {
   max-width: 750px !important;
+  margin-left: auto !important;
+  margin-right: auto !important;
 }
 
 /* ============================================

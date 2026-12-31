@@ -18,7 +18,7 @@
     "lucide-react": "^1.14.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "vditor": "^3.11.2",
+    "vditor": "4.0.1",
     "zustand": "^4.5.0"
   },
   "devDependencies": {

@@ -104,7 +104,7 @@ function countPlainText(md: string): number {
 // ============================================
 // Vditor IR 撤销/重做后的光标恢复
 // ============================================
-// Vditor 3.11.2 的 undo 会整块替换 .vditor-reset 的 innerHTML，并用快照里的 <wbr> 恢复选区；
+// Vditor 4.0.1 的 undo 会整块替换 .vditor-reset 的 innerHTML，并用快照里的 <wbr> 恢复选区；
 // 在 IR 代码块中，快照里的 <wbr> 可能停留在代码块开头，导致撤销后光标跳回块首。
 // 这里在 undo/redo 前后按代码块源码文本内的偏移映射光标，只干预 IR 代码块内的选区。
 
@@ -908,7 +908,9 @@ export const VditorEditor = React.memo<VditorEditorProps>(({ path, isInPane }) =
           mark: true,
           sup: true,
           sub: true,
-        } as any,
+          callout: false,
+          inlineMath: true,
+        },
       },
       hint: {
         parse: false,
@@ -1021,6 +1023,7 @@ export const VditorEditor = React.memo<VditorEditorProps>(({ path, isInPane }) =
           name: 'line',
           tip: '分割线',
           tipPosition: 's',
+          prefix: '---',
         },
         {
           name: 'code',
@@ -1305,19 +1308,7 @@ const relativePath = `${imageDirectory}/${fileName}`;
         store.setMarkdownLength(initialValue.length);
         store.setWordCount(countPlainText(initialValue));
         
-        // 手动启用上标和下标功能（等待官方发布 3.11.3）
-        try {
-          const lute = (vditor as any).vditor?.lute;
-          if (lute) {
-            lute.SetSup(true);
-            lute.SetSub(true);
-            // 重新渲染当前内容
-            const currentValue = vditor.getValue();
-            vditor.setValue(currentValue);
-          }
-        } catch (e) {
-          console.warn('[Lute] 启用上标/下标失败:', e);
-        }
+        // 上标/下标已由 preview.markdown.sup/sub 配置在 setLute 阶段启用
          
 // 处理本地图片加载
          processLocalImages(containerRef.current!, path);
@@ -1358,7 +1349,7 @@ const relativePath = `${imageDirectory}/${fileName}`;
         const getActiveEditor = (): HTMLElement | null => {
           const selectors = [
             '.vditor-ir .vditor-reset',
-            '.vditor-sv .vditor-reset',
+            '.vditor-sv.vditor-reset',
             '.vditor-wysiwyg .vditor-reset',
           ];
           for (const sel of selectors) {
@@ -1453,7 +1444,7 @@ const relativePath = `${imageDirectory}/${fileName}`;
         
         const scrollTargets = [
           '.vditor-ir .vditor-reset',
-          '.vditor-sv .vditor-reset',
+          '.vditor-sv.vditor-reset',
           '.vditor-wysiwyg .vditor-reset',
         ];
         for (const sel of scrollTargets) {
@@ -1627,7 +1618,7 @@ const relativePath = `${imageDirectory}/${fileName}`;
             let vditorResetEl: HTMLElement | null = null;
             const selectors = [
               '.vditor-ir .vditor-reset',
-              '.vditor-sv .vditor-reset', 
+              '.vditor-sv.vditor-reset', 
               '.vditor-wysiwyg .vditor-reset',
               '.vditor-reset'
             ];
@@ -1653,7 +1644,7 @@ const relativePath = `${imageDirectory}/${fileName}`;
             let currentReset: HTMLElement | null = null;
             const selectors = [
               '.vditor-ir .vditor-reset',
-              '.vditor-sv .vditor-reset',
+              '.vditor-sv.vditor-reset',
               '.vditor-wysiwyg .vditor-reset',
               '.vditor-reset'
             ];
@@ -2197,13 +2188,17 @@ const relativePath = `${imageDirectory}/${fileName}`;
                 
                 await new Promise<void>((resolve) => {
                   Vditor.preview(tempDiv, result.content || '', {
-      cdn: VDITOR_CDN,
+                    cdn: VDITOR_CDN,
                     mode: document.documentElement.classList.contains('dark') ? 'dark' : 'light',
                     markdown: {
                       codeBlockPreview: true,
                       mathBlockPreview: true,
                       toc: false,
                       mark: true,
+                      sup: true,
+                      sub: true,
+                      callout: false,
+                      inlineMath: true,
                     },
                     after: () => resolve(),
                   });
@@ -2374,43 +2369,160 @@ const relativePath = `${imageDirectory}/${fileName}`;
         
         // 在编辑器容器上拦截 Tab 键
         const tabKeydownHandler = (e: KeyboardEvent) => {
-          if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey) {
-            const selection = window.getSelection();
-            if (selection && selection.rangeCount > 0) {
-              const range = selection.getRangeAt(0);
-              
-              // 检查是否在表格内
-              const cell = range.startContainer.parentElement?.closest('td, th');
-              if (cell) {
-                return;
-              }
-              
-              // 检查是否在列表内 - 匹配 UL/OL/LI 标签
-              const listContainer = range.startContainer.parentElement?.closest('ul, ol, li');
-              if (listContainer) {
-                return;
+          if (e.key !== 'Tab' || e.ctrlKey || e.metaKey) return;
+
+          const currentMode = vditorRef.current?.getCurrentMode();
+          const internalVditor = (vditorRef.current as any)?.vditor;
+
+          // Vditor 4.0.0+ SV 模式为 <textarea>，选区与内容都基于 textarea 自身
+          if (currentMode === 'sv') {
+            const svElement = internalVditor?.sv?.element;
+            const textarea = (svElement instanceof HTMLTextAreaElement
+              ? svElement
+              : containerRef.current?.querySelector('textarea.vditor-sv.vditor-reset')) as HTMLTextAreaElement | null;
+            if (!textarea) return;
+
+            const start = textarea.selectionStart;
+            const end = textarea.selectionEnd;
+            const value = textarea.value;
+            const lineStart = value.lastIndexOf('\n', start - 1) + 1;
+            const rawLineEnd = value.indexOf('\n', start);
+            const lineEnd = rawLineEnd === -1 ? value.length : rawLineEnd;
+            const currentLine = value.slice(lineStart, lineEnd);
+            const lines = value.split('\n');
+            const lineIndex = value.slice(0, lineStart).split('\n').length - 1;
+
+            const isTableSeparatorLine = (line: string): boolean => {
+              const trimmed = line.trim();
+              if (!trimmed.includes('|') || !trimmed.includes('-')) return false;
+              return /^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$/.test(trimmed);
+            };
+            const looksLikeTableRow = /^\s*\|.*\|\s*$/.test(currentLine);
+            let inTable = false;
+            if (currentLine.includes('|')) {
+              if (looksLikeTableRow || isTableSeparatorLine(currentLine)) {
+                inTable = true;
+              } else {
+                for (let i = lineIndex - 1; i >= 0 && lines[i].includes('|'); i--) {
+                  if (isTableSeparatorLine(lines[i])) { inTable = true; break; }
+                }
+                if (!inTable) {
+                  for (let i = lineIndex + 1; i < lines.length && lines[i].includes('|'); i++) {
+                    if (isTableSeparatorLine(lines[i])) { inTable = true; break; }
+                  }
+                }
               }
             }
-            
-            // 不在表格或列表内，插入缩进
+
+            if (inTable) {
+              // Markdown 表格内 Tab 在单元格间移动光标，不修改内容
+              e.preventDefault();
+              e.stopPropagation();
+              e.stopImmediatePropagation();
+              let nextPos: number | null = null;
+              if (e.shiftKey) {
+                let searchFrom = start - 1;
+                while (searchFrom > lineStart && value[searchFrom] === ' ') searchFrom--;
+                let prevPipe = value.lastIndexOf('|', searchFrom);
+                if (prevPipe >= lineStart && value.slice(prevPipe + 1, start).trim() === '') {
+                  prevPipe = value.lastIndexOf('|', prevPipe - 1);
+                }
+                if (prevPipe >= lineStart) {
+                  nextPos = prevPipe + 1;
+                  if (value[nextPos] === ' ') nextPos += 1;
+                }
+              } else {
+                const nextPipe = value.indexOf('|', end);
+                if (nextPipe !== -1 && nextPipe <= lineEnd) {
+                  nextPos = nextPipe + 1;
+                  if (value[nextPos] === ' ') nextPos += 1;
+                }
+              }
+              if (nextPos !== null) {
+                const clampedPos = Math.max(lineStart, Math.min(lineEnd, nextPos));
+                textarea.focus();
+                textarea.setSelectionRange(clampedPos, clampedPos);
+              }
+              return;
+            }
+
+            const isListLine = /^\s*(?:[-*+]|\d+[.)])\s+/.test(currentLine);
+            if (isListLine) {
+              // 列表行交给 Vditor 处理；存在选区时仅阻止默认行为，避免 Vditor 空 tab 配置清空选区
+              if (start !== end) {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+              }
+              return;
+            }
+
+            if (e.shiftKey) {
+              // 取消行首全角空格缩进；其他缩进交给 Vditor
+              const lineBeforeCursor = value.slice(lineStart, start);
+              const fullWidthIndent = lineBeforeCursor.match(/^(　　|　)/);
+              if (fullWidthIndent) {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                const removeLen = fullWidthIndent[0].length;
+                textarea.setRangeText('', lineStart, lineStart + removeLen, 'end');
+                textarea.setSelectionRange(Math.max(lineStart, start - removeLen), Math.max(lineStart, end - removeLen));
+                textarea.dispatchEvent(new InputEvent('input', { bubbles: true }));
+              }
+              return;
+            }
+
             e.preventDefault();
             e.stopPropagation();
             e.stopImmediatePropagation();
-            isTabPressed = true;
-            lastTabTime = Date.now();
+            textarea.setRangeText('　　', start, end, 'end');
+            textarea.dispatchEvent(new InputEvent('input', { bubbles: true }));
+            return;
+          }
+
+          // IR / WYSIWYG 分支：保留原 Range 逻辑
+          const selection = window.getSelection();
+          if (selection && selection.rangeCount > 0) {
+            const range = selection.getRangeAt(0);
+            const startElement = range.startContainer.nodeType === Node.ELEMENT_NODE
+              ? range.startContainer as Element
+              : range.startContainer.parentElement;
             
-            if (selection && selection.rangeCount > 0) {
-              const range = selection.getRangeAt(0);
-              const textNode = document.createTextNode('　　');
-              range.insertNode(textNode);
-              range.setStartAfter(textNode);
-              range.collapse(true);
-              selection.removeAllRanges();
-              selection.addRange(range);
-              
-              // 触发 input 事件让 Vditor 知道内容变化了
-              containerRef.current?.querySelector('.vditor-reset')?.dispatchEvent(new InputEvent('input', { bubbles: true }));
+            // 检查是否在表格内
+            const cell = startElement?.closest('td, th');
+            if (cell) {
+              return;
             }
+            
+            // 检查是否在列表内 - 匹配 UL/OL/LI 标签
+            const listContainer = startElement?.closest('ul, ol, li');
+            if (listContainer) {
+              return;
+            }
+          }
+          
+          // 不在表格或列表内，插入缩进
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          isTabPressed = true;
+          lastTabTime = Date.now();
+          
+          if (selection && selection.rangeCount > 0) {
+            const range = selection.getRangeAt(0);
+            const textNode = document.createTextNode('　　');
+            range.insertNode(textNode);
+            range.setStartAfter(textNode);
+            range.collapse(true);
+            selection.removeAllRanges();
+            selection.addRange(range);
+            
+            // 触发当前模式编辑器元素的 input 事件，避免误派发到隐藏的其它模式节点
+            const activeEditorElement = (currentMode === 'wysiwyg'
+              ? internalVditor?.wysiwyg?.element
+              : internalVditor?.ir?.element) as HTMLElement | undefined;
+            activeEditorElement?.dispatchEvent(new InputEvent('input', { bubbles: true }));
           }
         };
         
@@ -2641,7 +2753,7 @@ const relativePath = `${imageDirectory}/${fileName}`;
         };
 
         // 原生 input 事件：只对白名单 inputType 触发自动滚动
-        // Vditor 3.11.2 的 undo 直接重设 innerHTML 并调用 options.input，不会触发原生 input 事件
+        // Vditor 4.0.1 的 undo 直接重设 innerHTML 并调用 options.input，不会触发原生 input 事件
         const AUTO_SCROLL_INPUT_TYPES = new Set([
           'insertText',
           'insertParagraph',
@@ -2682,7 +2794,7 @@ const relativePath = `${imageDirectory}/${fileName}`;
           vditorResetForScroll.addEventListener('keydown', handleKeyDown as EventListener);
         }
         
-        // 修复 Vditor 3.11.2 IR 撤销/重做相关问题：
+        // 修复 Vditor 4.0.1 IR 撤销/重做相关问题：
         // 1) undo/redo 后恢复代码块内光标（Vditor 快照里的 <wbr> 可能停留在代码块开头）
         // 2) 中文输入法每次 compositionend 立即落一个独立撤销快照：Vditor 的 processAfterRender
         //    用 undoDelay(800ms) 防抖，会清掉上一次定时器，把 800ms 内的多次上屏合并成一步；
