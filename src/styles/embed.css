@@ -105,7 +105,7 @@
   opacity: 1 !important;
 }
 
-.embed-content.vditor-reset {
+.embed-content {
   padding: 0 !important;
   background: transparent !important;
 }
@@ -182,8 +182,8 @@
   font-style: normal !important;
 }
 
-.embed-content blockquote:not(.callout),
-.vditor .vditor-content .embed-content.vditor-reset blockquote:not(.callout) {
+.embed-content blockquote:not(.callout):not(.alert),
+.vditor .vditor-content .vditor-reset .embed-content blockquote:not(.callout):not(.alert) {
   display: block !important;
   flex-direction: initial !important;
   border-left: 3px solid var(--accent-400, #60a5fa) !important;
@@ -196,22 +196,22 @@
 }
 
 /* 适配 Vditor 4.0.1 普通引用的 ::before 竖条与子段落间距 */
-.embed-content blockquote:not(.callout)::before,
-.vditor .vditor-content .embed-content.vditor-reset blockquote:not(.callout)::before {
+.embed-content blockquote:not(.callout):not(.alert)::before,
+.vditor .vditor-content .vditor-reset .embed-content blockquote:not(.callout):not(.alert)::before {
   display: none !important;
   content: none !important;
 }
 
-.embed-content blockquote:not(.callout) > p,
-.vditor .vditor-content .embed-content.vditor-reset blockquote:not(.callout) > p {
+.embed-content blockquote:not(.callout):not(.alert) > p,
+.vditor .vditor-content .vditor-reset .embed-content blockquote:not(.callout):not(.alert) > p {
   padding: 0 !important;
   margin: 8px 0 !important;
   line-height: inherit !important;
   border-radius: 0 !important;
 }
 
-.embed-content blockquote:not(.callout) > p:last-child,
-.vditor .vditor-content .embed-content.vditor-reset blockquote:not(.callout) > p:last-child {
+.embed-content blockquote:not(.callout):not(.alert) > p:last-child,
+.vditor .vditor-content .vditor-reset .embed-content blockquote:not(.callout):not(.alert) > p:last-child {
   margin-bottom: 0 !important;
 }
 

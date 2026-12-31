@@ -148,8 +148,8 @@
    引用块样式
    ============================================ */
 
-.vditor .vditor-ir pre.vditor-reset blockquote:not(.callout),
-.vditor .vditor-content .vditor-reset blockquote:not(.callout) {
+.vditor .vditor-ir pre.vditor-reset blockquote:not(.callout):not(.alert),
+.vditor .vditor-content .vditor-reset blockquote:not(.callout):not(.alert) {
   display: block !important;
   flex-direction: initial !important;
   border-left: 4px solid var(--accent-500) !important;
@@ -161,14 +161,14 @@
 }
 
 /* 适配 Vditor 4.0.1 普通引用的新样式：隐藏原生 ::before 竖条，恢复原有引用视觉 */
-.vditor .vditor-ir pre.vditor-reset blockquote:not(.callout)::before,
-.vditor .vditor-content .vditor-reset blockquote:not(.callout)::before {
+.vditor .vditor-ir pre.vditor-reset blockquote:not(.callout):not(.alert)::before,
+.vditor .vditor-content .vditor-reset blockquote:not(.callout):not(.alert)::before {
   display: none !important;
   content: none !important;
 }
 
-.vditor .vditor-ir pre.vditor-reset blockquote:not(.callout) > p,
-.vditor .vditor-content .vditor-reset blockquote:not(.callout) > p {
+.vditor .vditor-ir pre.vditor-reset blockquote:not(.callout):not(.alert) > p,
+.vditor .vditor-content .vditor-reset blockquote:not(.callout):not(.alert) > p {
   padding: 0 !important;
   margin-top: 0 !important;
   margin-bottom: 16px !important;
@@ -176,9 +176,40 @@
   border-radius: 0 !important;
 }
 
-.vditor .vditor-ir pre.vditor-reset blockquote:not(.callout) > p:last-child,
-.vditor .vditor-content .vditor-reset blockquote:not(.callout) > p:last-child {
+.vditor .vditor-ir pre.vditor-reset blockquote:not(.callout):not(.alert) > p:last-child,
+.vditor .vditor-content .vditor-reset blockquote:not(.callout):not(.alert) > p:last-child {
   margin-bottom: 0 !important;
+}
+
+/* 适配 Vditor 4.0.1 原生 blockquote:not(.callout) 对 Alerts 的残留影响（flex/竖条/子段落样式） */
+.vditor .vditor-reset blockquote.alert {
+  display: block !important;
+  flex-direction: initial !important;
+  color: var(--editor-text-secondary) !important;
+}
+
+.vditor .vditor-reset blockquote.alert::before {
+  background-color: transparent !important;
+  bottom: auto !important;
+  border-radius: 0 !important;
+}
+
+/* IR 编辑区的 Alerts 图标由首段 p 的 ::before/背景图提供，隐藏原生引用竖条 */
+.vditor .vditor-ir pre.vditor-reset > blockquote.alert::before {
+  display: none !important;
+  content: none !important;
+}
+
+.vditor .vditor-reset blockquote.alert > p {
+  padding: 0;
+  margin-top: 0;
+  margin-bottom: 16px;
+  line-height: inherit;
+  border-radius: 0;
+}
+
+.vditor .vditor-reset blockquote.alert > p:last-child {
+  margin-bottom: 0;
 }
 
 /* ============================================

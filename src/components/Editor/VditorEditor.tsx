@@ -2369,43 +2369,160 @@ const relativePath = `${imageDirectory}/${fileName}`;
         
         // 在编辑器容器上拦截 Tab 键
         const tabKeydownHandler = (e: KeyboardEvent) => {
-          if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey) {
-            const selection = window.getSelection();
-            if (selection && selection.rangeCount > 0) {
-              const range = selection.getRangeAt(0);
-              
-              // 检查是否在表格内
-              const cell = range.startContainer.parentElement?.closest('td, th');
-              if (cell) {
-                return;
-              }
-              
-              // 检查是否在列表内 - 匹配 UL/OL/LI 标签
-              const listContainer = range.startContainer.parentElement?.closest('ul, ol, li');
-              if (listContainer) {
-                return;
+          if (e.key !== 'Tab' || e.ctrlKey || e.metaKey) return;
+
+          const currentMode = vditorRef.current?.getCurrentMode();
+          const internalVditor = (vditorRef.current as any)?.vditor;
+
+          // Vditor 4.0.0+ SV 模式为 <textarea>，选区与内容都基于 textarea 自身
+          if (currentMode === 'sv') {
+            const svElement = internalVditor?.sv?.element;
+            const textarea = (svElement instanceof HTMLTextAreaElement
+              ? svElement
+              : containerRef.current?.querySelector('textarea.vditor-sv.vditor-reset')) as HTMLTextAreaElement | null;
+            if (!textarea) return;
+
+            const start = textarea.selectionStart;
+            const end = textarea.selectionEnd;
+            const value = textarea.value;
+            const lineStart = value.lastIndexOf('\n', start - 1) + 1;
+            const rawLineEnd = value.indexOf('\n', start);
+            const lineEnd = rawLineEnd === -1 ? value.length : rawLineEnd;
+            const currentLine = value.slice(lineStart, lineEnd);
+            const lines = value.split('\n');
+            const lineIndex = value.slice(0, lineStart).split('\n').length - 1;
+
+            const isTableSeparatorLine = (line: string): boolean => {
+              const trimmed = line.trim();
+              if (!trimmed.includes('|') || !trimmed.includes('-')) return false;
+              return /^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$/.test(trimmed);
+            };
+            const looksLikeTableRow = /^\s*\|.*\|\s*$/.test(currentLine);
+            let inTable = false;
+            if (currentLine.includes('|')) {
+              if (looksLikeTableRow || isTableSeparatorLine(currentLine)) {
+                inTable = true;
+              } else {
+                for (let i = lineIndex - 1; i >= 0 && lines[i].includes('|'); i--) {
+                  if (isTableSeparatorLine(lines[i])) { inTable = true; break; }
+                }
+                if (!inTable) {
+                  for (let i = lineIndex + 1; i < lines.length && lines[i].includes('|'); i++) {
+                    if (isTableSeparatorLine(lines[i])) { inTable = true; break; }
+                  }
+                }
               }
             }
-            
-            // 不在表格或列表内，插入缩进
+
+            if (inTable) {
+              // Markdown 表格内 Tab 在单元格间移动光标，不修改内容
+              e.preventDefault();
+              e.stopPropagation();
+              e.stopImmediatePropagation();
+              let nextPos: number | null = null;
+              if (e.shiftKey) {
+                let searchFrom = start - 1;
+                while (searchFrom > lineStart && value[searchFrom] === ' ') searchFrom--;
+                let prevPipe = value.lastIndexOf('|', searchFrom);
+                if (prevPipe >= lineStart && value.slice(prevPipe + 1, start).trim() === '') {
+                  prevPipe = value.lastIndexOf('|', prevPipe - 1);
+                }
+                if (prevPipe >= lineStart) {
+                  nextPos = prevPipe + 1;
+                  if (value[nextPos] === ' ') nextPos += 1;
+                }
+              } else {
+                const nextPipe = value.indexOf('|', end);
+                if (nextPipe !== -1 && nextPipe <= lineEnd) {
+                  nextPos = nextPipe + 1;
+                  if (value[nextPos] === ' ') nextPos += 1;
+                }
+              }
+              if (nextPos !== null) {
+                const clampedPos = Math.max(lineStart, Math.min(lineEnd, nextPos));
+                textarea.focus();
+                textarea.setSelectionRange(clampedPos, clampedPos);
+              }
+              return;
+            }
+
+            const isListLine = /^\s*(?:[-*+]|\d+[.)])\s+/.test(currentLine);
+            if (isListLine) {
+              // 列表行交给 Vditor 处理；存在选区时仅阻止默认行为，避免 Vditor 空 tab 配置清空选区
+              if (start !== end) {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+              }
+              return;
+            }
+
+            if (e.shiftKey) {
+              // 取消行首全角空格缩进；其他缩进交给 Vditor
+              const lineBeforeCursor = value.slice(lineStart, start);
+              const fullWidthIndent = lineBeforeCursor.match(/^(　　|　)/);
+              if (fullWidthIndent) {
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                const removeLen = fullWidthIndent[0].length;
+                textarea.setRangeText('', lineStart, lineStart + removeLen, 'end');
+                textarea.setSelectionRange(Math.max(lineStart, start - removeLen), Math.max(lineStart, end - removeLen));
+                textarea.dispatchEvent(new InputEvent('input', { bubbles: true }));
+              }
+              return;
+            }
+
             e.preventDefault();
             e.stopPropagation();
             e.stopImmediatePropagation();
-            isTabPressed = true;
-            lastTabTime = Date.now();
+            textarea.setRangeText('　　', start, end, 'end');
+            textarea.dispatchEvent(new InputEvent('input', { bubbles: true }));
+            return;
+          }
+
+          // IR / WYSIWYG 分支：保留原 Range 逻辑
+          const selection = window.getSelection();
+          if (selection && selection.rangeCount > 0) {
+            const range = selection.getRangeAt(0);
+            const startElement = range.startContainer.nodeType === Node.ELEMENT_NODE
+              ? range.startContainer as Element
+              : range.startContainer.parentElement;
             
-            if (selection && selection.rangeCount > 0) {
-              const range = selection.getRangeAt(0);
-              const textNode = document.createTextNode('　　');
-              range.insertNode(textNode);
-              range.setStartAfter(textNode);
-              range.collapse(true);
-              selection.removeAllRanges();
-              selection.addRange(range);
-              
-              // 触发 input 事件让 Vditor 知道内容变化了
-              containerRef.current?.querySelector('.vditor-reset')?.dispatchEvent(new InputEvent('input', { bubbles: true }));
+            // 检查是否在表格内
+            const cell = startElement?.closest('td, th');
+            if (cell) {
+              return;
             }
+            
+            // 检查是否在列表内 - 匹配 UL/OL/LI 标签
+            const listContainer = startElement?.closest('ul, ol, li');
+            if (listContainer) {
+              return;
+            }
+          }
+          
+          // 不在表格或列表内，插入缩进
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          isTabPressed = true;
+          lastTabTime = Date.now();
+          
+          if (selection && selection.rangeCount > 0) {
+            const range = selection.getRangeAt(0);
+            const textNode = document.createTextNode('　　');
+            range.insertNode(textNode);
+            range.setStartAfter(textNode);
+            range.collapse(true);
+            selection.removeAllRanges();
+            selection.addRange(range);
+            
+            // 触发当前模式编辑器元素的 input 事件，避免误派发到隐藏的其它模式节点
+            const activeEditorElement = (currentMode === 'wysiwyg'
+              ? internalVditor?.wysiwyg?.element
+              : internalVditor?.ir?.element) as HTMLElement | undefined;
+            activeEditorElement?.dispatchEvent(new InputEvent('input', { bubbles: true }));
           }
         };
         
