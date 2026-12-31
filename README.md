@@ -257,4 +257,6 @@ https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download-section
 
 ## License
 
-MIT
+本项目采用 [MITNC-1.1（MIT + No Capture License）](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)，许可证全文见 [LICENSE](LICENSE)。
+
+> MITNC-1.1 是 source-available（源码可用）许可证，并非 OSI 认可的开源许可证；许可证原文与说明见 [the-shop/mitnc](https://github.com/the-shop/mitnc)。
