@@ -182,13 +182,37 @@
   font-style: normal !important;
 }
 
-.embed-content blockquote {
+.embed-content blockquote:not(.callout),
+.vditor .vditor-content .embed-content.vditor-reset blockquote:not(.callout) {
+  display: block !important;
+  flex-direction: initial !important;
   border-left: 3px solid var(--accent-400, #60a5fa) !important;
-  padding-left: 12px !important;
+  border-radius: 0 !important;
+  padding: 0 0 0 12px !important;
   margin: 8px 0 !important;
   color: var(--editor-text-secondary, #6b7280) !important;
   background: transparent !important;
   font-style: italic !important;
+}
+
+/* 适配 Vditor 4.0.1 普通引用的 ::before 竖条与子段落间距 */
+.embed-content blockquote:not(.callout)::before,
+.vditor .vditor-content .embed-content.vditor-reset blockquote:not(.callout)::before {
+  display: none !important;
+  content: none !important;
+}
+
+.embed-content blockquote:not(.callout) > p,
+.vditor .vditor-content .embed-content.vditor-reset blockquote:not(.callout) > p {
+  padding: 0 !important;
+  margin: 8px 0 !important;
+  line-height: inherit !important;
+  border-radius: 0 !important;
+}
+
+.embed-content blockquote:not(.callout) > p:last-child,
+.vditor .vditor-content .embed-content.vditor-reset blockquote:not(.callout) > p:last-child {
+  margin-bottom: 0 !important;
 }
 
 .embed-content blockquote * {
