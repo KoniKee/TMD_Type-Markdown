@@ -34,6 +34,22 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
   const [matchCount, setMatchCount] = useState(0);
   const [currentMatch, setCurrentMatch] = useState(0);
   const findInputRef = useRef<HTMLInputElement>(null);
+  // Vditor 4.0.0+ 的 SV 模式改为 <textarea>，无法用 DOM 节点高亮，改用 value 偏移记录匹配
+  const svMatchesRef = useRef<Array<{ start: number; end: number }>>([]);
+  const svCurrentIndexRef = useRef(0);
+
+  // 获取当前 SV 模式的 textarea（仅在 SV 模式下返回）
+  const getSvTextarea = useCallback((): HTMLTextAreaElement | null => {
+    if (vditor) {
+      const internal = (vditor as any).vditor;
+      if (internal?.currentMode === 'sv') {
+        const el = internal?.sv?.element;
+        if (el instanceof HTMLTextAreaElement) return el;
+      }
+    }
+    const fallback = document.querySelector('textarea.vditor-sv.vditor-reset');
+    return fallback instanceof HTMLTextAreaElement ? fallback : null;
+  }, [vditor]);
 
   // 弹窗打开时自动聚焦到查找输入框
   useEffect(() => {
@@ -42,13 +58,26 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
       findInputRef.current.select();
       // 重置状态
       setMatchCount(0);
+      setCurrentMatch(0);
+      svMatchesRef.current = [];
+      svCurrentIndexRef.current = 0;
     }
   }, [isOpen]);
 
   // 清除所有高亮
   const clearHighlights = useCallback(() => {
+    const svTextarea = getSvTextarea();
+    if (svTextarea) {
+      svMatchesRef.current = [];
+      svCurrentIndexRef.current = 0;
+      if (svTextarea.selectionStart !== svTextarea.selectionEnd) {
+        svTextarea.setSelectionRange(svTextarea.selectionEnd, svTextarea.selectionEnd);
+      }
+      return;
+    }
+
     const editorElement = document.querySelector('.vditor-ir .vditor-reset') ||
-                        document.querySelector('.vditor-sv .vditor-reset') ||
+                        document.querySelector('.vditor-sv.vditor-reset') ||
                         document.querySelector('.vditor-wysiwyg .vditor-reset') ||
                         document.querySelector('.vditor-reset');
     
@@ -68,7 +97,7 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
     if (selection) {
       selection.removeAllRanges();
     }
-  }, []);
+  }, [getSvTextarea]);
 
   // ESC 键关闭弹窗
   useEffect(() => {
@@ -91,6 +120,38 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
   // 辅助函数：转义正则表达式特殊字符
   const escapeRegExp = (string: string): string => {
     return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  };
+
+  // 在 SV textarea 的 value 中查找所有匹配偏移
+  const findSvMatches = (content: string, keyword: string): Array<{ start: number; end: number }> => {
+    const matches: Array<{ start: number; end: number }> = [];
+    if (!keyword) return matches;
+    const regex = new RegExp(escapeRegExp(keyword), 'gi');
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(content)) !== null) {
+      matches.push({ start: match.index, end: match.index + match[0].length });
+      if (match[0].length === 0) regex.lastIndex++;
+    }
+    return matches;
+  };
+
+  // 滚动 SV textarea 到指定偏移所在行（不抢走查找输入框焦点）
+  const scrollSvToOffset = (textarea: HTMLTextAreaElement, offset: number) => {
+    const lineIndex = textarea.value.slice(0, offset).split('\n').length - 1;
+    const style = window.getComputedStyle(textarea);
+    const lineHeight = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.5 || 22;
+    const paddingTop = parseFloat(style.paddingTop) || 0;
+    const targetTop = lineIndex * lineHeight + paddingTop;
+    const visibleHeight = textarea.clientHeight;
+    if (targetTop < textarea.scrollTop || targetTop > textarea.scrollTop + visibleHeight - lineHeight * 2) {
+      textarea.scrollTop = Math.max(0, targetTop - visibleHeight / 2);
+    }
+  };
+
+  // 选中 SV textarea 中的当前匹配并滚动到可见位置
+  const selectSvMatch = (textarea: HTMLTextAreaElement, start: number, end: number) => {
+    textarea.setSelectionRange(start, end);
+    scrollSvToOffset(textarea, start);
   };
 
   /**
@@ -116,9 +177,25 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
   const handleFind = useCallback(() => {
     if (!findText || !vditor) return;
 
+    const svTextarea = getSvTextarea();
+    if (svTextarea) {
+      clearHighlights();
+      const matches = findSvMatches(svTextarea.value, findText);
+      svMatchesRef.current = matches;
+      svCurrentIndexRef.current = 0;
+      setMatchCount(matches.length);
+      setCurrentMatch(matches.length > 0 ? 1 : 0);
+      if (matches.length === 0) {
+        alert('未找到匹配项');
+        return;
+      }
+      selectSvMatch(svTextarea, matches[0].start, matches[0].end);
+      return;
+    }
+
     // 获取编辑器元素
     const editorElement = document.querySelector('.vditor-ir .vditor-reset') ||
-                        document.querySelector('.vditor-sv .vditor-reset') ||
+                        document.querySelector('.vditor-sv.vditor-reset') ||
                         document.querySelector('.vditor-wysiwyg .vditor-reset') ||
                         document.querySelector('.vditor-reset');
     
@@ -179,7 +256,7 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
       firstHighlight.scrollIntoView({ behavior: 'smooth', block: 'center' });
       firstHighlight.style.backgroundColor = '#ff9800'; // 当前匹配用不同颜色
     }
-  }, [findText, vditor, clearHighlights]);
+  }, [findText, vditor, clearHighlights, getSvTextarea]);
 
   /**
    * 查找下一个 - 滚动到下一个高亮
@@ -187,9 +264,23 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
   const handleFindNext = useCallback(() => {
     if (!findText || matchCount === 0) return;
 
+    const svTextarea = getSvTextarea();
+    if (svTextarea) {
+      const matches = svMatchesRef.current;
+      if (matches.length === 0) {
+        handleFind();
+        return;
+      }
+      const nextIndex = (svCurrentIndexRef.current + 1) % matches.length;
+      svCurrentIndexRef.current = nextIndex;
+      setCurrentMatch(nextIndex + 1);
+      selectSvMatch(svTextarea, matches[nextIndex].start, matches[nextIndex].end);
+      return;
+    }
+
     // 获取编辑器元素
     const editorElement = document.querySelector('.vditor-ir .vditor-reset') ||
-                        document.querySelector('.vditor-sv .vditor-reset') ||
+                        document.querySelector('.vditor-sv.vditor-reset') ||
                         document.querySelector('.vditor-wysiwyg .vditor-reset') ||
                         document.querySelector('.vditor-reset');
     
@@ -211,7 +302,7 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
       nextHighlight.scrollIntoView({ behavior: 'smooth', block: 'center' });
       nextHighlight.style.backgroundColor = '#ff9800'; // 当前匹配用不同颜色
     }
-  }, [findText, matchCount, currentMatch]);
+  }, [findText, matchCount, currentMatch, getSvTextarea, handleFind]);
 
   /**
    * 替换功能 - 替换当前高亮的文本，然后查找下一个
@@ -219,9 +310,45 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
   const handleReplace = useCallback(() => {
     if (!findText || !vditor) return;
 
+    const svTextarea = getSvTextarea();
+    if (svTextarea) {
+      const matches = svMatchesRef.current;
+      if (matches.length === 0) {
+        handleFind();
+        return;
+      }
+      let currentIndex = svCurrentIndexRef.current;
+      if (currentIndex < 0 || currentIndex >= matches.length) currentIndex = 0;
+      const target = matches[currentIndex];
+      // 文本可能已被外部编辑，校验后失效则重新查找
+      if (svTextarea.value.slice(target.start, target.end).toLowerCase() !== findText.toLowerCase()) {
+        handleFind();
+        return;
+      }
+      svTextarea.setRangeText(replaceText, target.start, target.end, 'end');
+      // 派发 input 事件，触发 Vditor SV 的 processAfterRender（预览、store 同步、撤销栈）
+      svTextarea.dispatchEvent(new Event('input', { bubbles: true }));
+
+      const newMatches = findSvMatches(svTextarea.value, findText);
+      svMatchesRef.current = newMatches;
+      setMatchCount(newMatches.length);
+      if (newMatches.length > 0) {
+        const replacedEnd = target.start + replaceText.length;
+        let nextIndex = newMatches.findIndex(m => m.start >= replacedEnd);
+        if (nextIndex === -1) nextIndex = 0;
+        svCurrentIndexRef.current = nextIndex;
+        setCurrentMatch(nextIndex + 1);
+        selectSvMatch(svTextarea, newMatches[nextIndex].start, newMatches[nextIndex].end);
+      } else {
+        svCurrentIndexRef.current = 0;
+        setCurrentMatch(0);
+      }
+      return;
+    }
+
     // 获取编辑器元素
     const editorElement = document.querySelector('.vditor-ir .vditor-reset') ||
-                        document.querySelector('.vditor-sv .vditor-reset') ||
+                        document.querySelector('.vditor-sv.vditor-reset') ||
                         document.querySelector('.vditor-wysiwyg .vditor-reset') ||
                         document.querySelector('.vditor-reset');
     
@@ -261,13 +388,39 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
       // 如果没有当前高亮，先查找
       handleFind();
     }
-  }, [findText, replaceText, vditor, matchCount, handleFind]);
+  }, [findText, replaceText, vditor, matchCount, handleFind, getSvTextarea]);
 
   /**
    * 全部替换
    */
   const handleReplaceAll = useCallback(() => {
     if (!findText || !vditor) return;
+
+    const svTextarea = getSvTextarea();
+    if (svTextarea) {
+      try {
+        const regex = new RegExp(escapeRegExp(findText), 'gi');
+        const matches = svTextarea.value.match(regex);
+        const count = matches ? matches.length : 0;
+        if (count === 0) {
+          alert('未找到匹配项');
+          return;
+        }
+        const newContent = svTextarea.value.replace(regex, () => replaceText);
+        svTextarea.value = newContent;
+        svTextarea.setSelectionRange(newContent.length, newContent.length);
+        // 派发 input 事件，触发 Vditor SV 的 processAfterRender（预览、store 同步、撤销栈）
+        svTextarea.dispatchEvent(new Event('input', { bubbles: true }));
+        svMatchesRef.current = [];
+        svCurrentIndexRef.current = 0;
+        setMatchCount(0);
+        setCurrentMatch(0);
+        alert(`已替换 ${count} 处`);
+      } catch (error) {
+        console.error('全部替换失败:', error);
+      }
+      return;
+    }
 
     const content = vditor.getValue();
     try {
@@ -291,7 +444,7 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
     } catch (error) {
       console.error('全部替换失败:', error);
     }
-  }, [findText, replaceText, vditor]);
+  }, [findText, replaceText, vditor, getSvTextarea]);
 
   // 输入框回车触发查找下一个
   const handleFindKeyDown = (e: React.KeyboardEvent) => {
@@ -367,6 +520,9 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
               onChange={(e) => {
                 setFindText(e.target.value);
                 setMatchCount(0);
+                setCurrentMatch(0);
+                svMatchesRef.current = [];
+                svCurrentIndexRef.current = 0;
               }}
               onKeyDown={handleFindKeyDown}
               className="w-full px-3 py-2 bg-[var(--editor-bg)] border border-[var(--editor-border)] rounded-md text-sm text-[var(--editor-text)] placeholder-[var(--editor-text-secondary)] focus:outline-none focus:ring-2 focus:ring-blue-500/50 focus:border-blue-500 transition-all"
