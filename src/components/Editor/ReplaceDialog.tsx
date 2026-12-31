@@ -78,6 +78,20 @@ function applyDialogTransform(el: HTMLElement, position: DialogPosition) {
   el.style.transform = `translate3d(${position.x}px, ${position.y}px, 0)`;
 }
 
+function findScrollableAncestor(element: HTMLElement): HTMLElement | null {
+  let node = element.parentElement;
+  while (node && node !== document.body && node !== document.documentElement) {
+    const style = window.getComputedStyle(node);
+    const scrollableY = style.overflowY === 'auto' || style.overflowY === 'scroll';
+    const scrollableX = style.overflowX === 'auto' || style.overflowX === 'scroll';
+    if ((scrollableY && node.scrollHeight > node.clientHeight + 1) || (scrollableX && node.scrollWidth > node.clientWidth + 1)) {
+      return node;
+    }
+    node = node.parentElement;
+  }
+  return null;
+}
+
 function getInitialDialogPosition(): DialogPosition {
   if (typeof window === 'undefined') return { x: 0, y: 80 };
   const saved = readStoredDialogPosition();
@@ -136,6 +150,10 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
     focusTarget: HTMLElement | null;
     handleEl: HTMLElement | null;
   } | null>(null);
+  // 自动避让当前匹配项
+  const autoMoveTransitionTimerRef = useRef<number | null>(null);
+  const pendingAvoidCleanupRef = useRef<(() => void) | null>(null);
+  const avoidTokenRef = useRef(0);
 
   const updatePosition = useCallback((next: DialogPosition) => {
     positionRef.current = next;
@@ -143,6 +161,209 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
     const el = dialogRef.current;
     if (el) applyDialogTransform(el, next);
   }, []);
+
+  const cancelPendingAvoid = useCallback(() => {
+    avoidTokenRef.current++;
+    const cleanup = pendingAvoidCleanupRef.current;
+    pendingAvoidCleanupRef.current = null;
+    if (cleanup) cleanup();
+  }, []);
+
+  // 计算不遮挡当前匹配项且离当前位置最近的弹框位置，并带平滑过渡移动
+  const avoidMatchElement = useCallback((matchElement: HTMLElement) => {
+    const dialogEl = dialogRef.current;
+    if (!dialogEl || dragStateRef.current || !matchElement.isConnected) return;
+
+    // 用 Range 获取匹配文本的逐行客户端矩形，避免跨行时用粗外接框误判
+    const range = document.createRange();
+    range.selectNodeContents(matchElement);
+    const rawRects = Array.from(range.getClientRects()).filter(r => r.width > 0 && r.height > 0);
+    const rects = (rawRects.length > 0 ? rawRects : Array.from(matchElement.getClientRects()))
+      .filter(r => r.width > 0 && r.height > 0)
+      .map(r => ({ left: r.left, top: r.top, right: r.right, bottom: r.bottom }));
+    if (rects.length === 0) return;
+
+    const width = dialogEl.offsetWidth;
+    const height = dialogEl.offsetHeight;
+    const viewportWidth = window.innerWidth;
+    const viewportHeight = window.innerHeight;
+    const current = positionRef.current;
+    const gap = 8;
+    const expandedRects = rects.map(r => ({
+      left: r.left - gap,
+      top: r.top - gap,
+      right: r.right + gap,
+      bottom: r.bottom + gap,
+    }));
+
+    const overlapArea = (x: number, y: number, list: Array<{ left: number; top: number; right: number; bottom: number }>) => {
+      const dialogRight = x + width;
+      const dialogBottom = y + height;
+      let area = 0;
+      for (const r of list) {
+        const w = Math.min(dialogRight, r.right) - Math.max(x, r.left);
+        const h = Math.min(dialogBottom, r.bottom) - Math.max(y, r.top);
+        if (w > 0 && h > 0) area += w * h;
+      }
+      return area;
+    };
+
+    // 当前弹框与匹配项（含 8px 间距）不相交时保持不动
+    if (overlapArea(current.x, current.y, expandedRects) === 0) return;
+
+    const maxX = Math.max(DIALOG_MARGIN, viewportWidth - width - DIALOG_MARGIN);
+    const maxY = Math.max(DIALOG_MARGIN, viewportHeight - height - DIALOG_MARGIN);
+    const clampX = (x: number) => Math.min(Math.max(x, DIALOG_MARGIN), maxX);
+    const clampY = (y: number) => Math.min(Math.max(y, DIALOG_MARGIN), maxY);
+
+    const candidateXs = new Set<number>();
+    const candidateYs = new Set<number>();
+    const addX = (x: number) => candidateXs.add(clampX(x));
+    const addY = (y: number) => candidateYs.add(clampY(y));
+
+    // 当前位置、视口边缘与居中位置
+    addX(current.x);
+    addY(current.y);
+    addX(DIALOG_MARGIN);
+    addX(maxX);
+    addX((viewportWidth - width) / 2);
+    addY(DIALOG_MARGIN);
+    addY(maxY);
+    addY((viewportHeight - height) / 2);
+    addY(80);
+
+    // 围绕匹配外接框和每个逐行矩形生成左/右/上/下及居中对齐候选
+    const union = {
+      left: Math.min(...rects.map(r => r.left)),
+      top: Math.min(...rects.map(r => r.top)),
+      right: Math.max(...rects.map(r => r.right)),
+      bottom: Math.max(...rects.map(r => r.bottom)),
+    };
+    const addCandidatesAround = (r: { left: number; top: number; right: number; bottom: number }) => {
+      addX(r.left - gap - width); // 匹配左侧
+      addX(r.right + gap); // 匹配右侧
+      addY(r.top - gap - height); // 匹配上方
+      addY(r.bottom + gap); // 匹配下方
+      addX((r.left + r.right) / 2 - width / 2);
+      addY((r.top + r.bottom) / 2 - height / 2);
+    };
+    addCandidatesAround(union);
+    for (const r of rects) addCandidatesAround(r);
+
+    let best = {
+      x: current.x,
+      y: current.y,
+      expandedArea: overlapArea(current.x, current.y, expandedRects),
+      realArea: overlapArea(current.x, current.y, rects),
+      distance: 0,
+    };
+    for (const x of candidateXs) {
+      for (const y of candidateYs) {
+        const expandedArea = overlapArea(x, y, expandedRects);
+        if (expandedArea > best.expandedArea) continue;
+        const realArea = overlapArea(x, y, rects);
+        const distance = Math.abs(x - current.x) + Math.abs(y - current.y);
+        if (
+          expandedArea < best.expandedArea ||
+          (expandedArea === best.expandedArea && realArea < best.realArea) ||
+          (expandedArea === best.expandedArea && realArea === best.realArea && distance < best.distance)
+        ) {
+          best = { x, y, expandedArea, realArea, distance };
+        }
+      }
+    }
+
+    if (best.x === current.x && best.y === current.y) return;
+
+    const next = { x: best.x, y: best.y };
+    if (autoMoveTransitionTimerRef.current !== null) {
+      clearTimeout(autoMoveTransitionTimerRef.current);
+      autoMoveTransitionTimerRef.current = null;
+    }
+    dialogEl.style.transition = 'transform 150ms ease-out';
+    positionRef.current = next;
+    applyDialogTransform(dialogEl, next);
+    setPosition(next);
+    hasCustomPositionRef.current = true;
+    writeStoredDialogPosition(next);
+    autoMoveTransitionTimerRef.current = window.setTimeout(() => {
+      autoMoveTransitionTimerRef.current = null;
+      if (dialogRef.current) dialogRef.current.style.removeProperty('transition');
+    }, 180);
+  }, []);
+
+  // 滚动到当前匹配项，并在平滑滚动结束后再测量/避让（避免滚动途中误判与反复抖动）
+  const scrollToHighlightAndAvoid = useCallback((matchElement: HTMLElement) => {
+    cancelPendingAvoid();
+    if (!dialogRef.current || dragStateRef.current) return;
+
+    const scroller = findScrollableAncestor(matchElement);
+    const scrollTarget: EventTarget = scroller ?? window;
+    const getScrollPosition = () => scroller
+      ? { top: scroller.scrollTop, left: scroller.scrollLeft }
+      : { top: window.scrollY, left: window.scrollX };
+    const initialPosition = getScrollPosition();
+
+    matchElement.scrollIntoView({ behavior: 'smooth', block: 'center' });
+
+    const token = avoidTokenRef.current;
+    let debounceTimer: number | null = null;
+    let maxTimer: number | null = null;
+    let raf1: number | null = null;
+    let raf2: number | null = null;
+
+    function cleanup() {
+      if (debounceTimer !== null) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      if (maxTimer !== null) {
+        clearTimeout(maxTimer);
+        maxTimer = null;
+      }
+      if (raf1 !== null) cancelAnimationFrame(raf1);
+      if (raf2 !== null) cancelAnimationFrame(raf2);
+      raf1 = null;
+      raf2 = null;
+      scrollTarget.removeEventListener('scroll', handleScroll as EventListener);
+      scrollTarget.removeEventListener('scrollend', handleScrollEnd as EventListener);
+      if (pendingAvoidCleanupRef.current === cleanup) {
+        pendingAvoidCleanupRef.current = null;
+      }
+    }
+
+    function finish() {
+      if (token !== avoidTokenRef.current) return;
+      cleanup();
+      if (dragStateRef.current) return;
+      avoidMatchElement(matchElement);
+    }
+
+    function handleScroll() {
+      if (debounceTimer !== null) clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(finish, 120);
+    }
+
+    function handleScrollEnd() {
+      finish();
+    }
+
+    pendingAvoidCleanupRef.current = cleanup;
+    scrollTarget.addEventListener('scroll', handleScroll as EventListener, { passive: true });
+    scrollTarget.addEventListener('scrollend', handleScrollEnd as EventListener);
+    maxTimer = window.setTimeout(finish, 1200);
+
+    // 平滑滚动未发生（元素已在目标位置或已到滚动边界）时，两帧后直接测量
+    raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        if (token !== avoidTokenRef.current) return;
+        const nowPosition = getScrollPosition();
+        if (nowPosition.top === initialPosition.top && nowPosition.left === initialPosition.left) {
+          finish();
+        }
+      });
+    });
+  }, [cancelPendingAvoid, avoidMatchElement]);
 
   // 获取当前 SV 模式的 textarea（仅在 SV 模式下返回；IR/WYSIWYG 下不能误用隐藏的 textarea）
   const getSvTextarea = useCallback((): HTMLTextAreaElement | null => {
@@ -217,8 +438,14 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     const handleResize = () => {
+      cancelPendingAvoid();
       const el = dialogRef.current;
       if (!el) return;
+      if (autoMoveTransitionTimerRef.current !== null) {
+        clearTimeout(autoMoveTransitionTimerRef.current);
+        autoMoveTransitionTimerRef.current = null;
+      }
+      el.style.removeProperty('transition');
       const width = el.offsetWidth;
       const height = el.offsetHeight;
       const viewportWidth = window.innerWidth;
@@ -254,11 +481,16 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
     };
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
-  }, [isOpen, updatePosition]);
+  }, [isOpen, updatePosition, cancelPendingAvoid]);
 
   // 拖动结束/组件卸载时清理 rAF、恢复 body 文本选择与拖动光标
   useEffect(() => {
     return () => {
+      cancelPendingAvoid();
+      if (autoMoveTransitionTimerRef.current !== null) {
+        clearTimeout(autoMoveTransitionTimerRef.current);
+        autoMoveTransitionTimerRef.current = null;
+      }
       const drag = dragStateRef.current;
       if (drag) {
         if (drag.rafId !== null) cancelAnimationFrame(drag.rafId);
@@ -266,8 +498,9 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
         drag.handleEl?.style.removeProperty('cursor');
         dragStateRef.current = null;
       }
+      dialogRef.current?.style.removeProperty('transition');
     };
-  }, []);
+  }, [cancelPendingAvoid]);
 
   const handleDragPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 || !e.isPrimary) return;
@@ -276,6 +509,20 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
     if (target?.closest('button, input, textarea, select, a')) return;
     const el = dialogRef.current;
     if (!el) return;
+
+    // 开始拖动时取消待执行的自动避让，并立即禁用自动移动过渡
+    cancelPendingAvoid();
+    if (autoMoveTransitionTimerRef.current !== null) {
+      clearTimeout(autoMoveTransitionTimerRef.current);
+      autoMoveTransitionTimerRef.current = null;
+    }
+    if (el.style.transition) {
+      // 若在自动移动过渡中按下，先固定到当前视觉位置，避免禁用过渡时跳变
+      const rect = el.getBoundingClientRect();
+      positionRef.current = { x: rect.left, y: rect.top };
+      applyDialogTransform(el, positionRef.current);
+    }
+    el.style.removeProperty('transition');
 
     const width = el.offsetWidth;
     const height = el.offsetHeight;
@@ -317,7 +564,7 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
       focusTarget,
       handleEl: e.currentTarget,
     };
-  }, []);
+  }, [cancelPendingAvoid]);
 
   const handleDragPointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     const drag = dragStateRef.current;
@@ -377,6 +624,7 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
 
   // 清除所有高亮
   const clearHighlights = useCallback(() => {
+    cancelPendingAvoid();
     const svTextarea = getSvTextarea();
     if (svTextarea) {
       svMatchesRef.current = [];
@@ -404,7 +652,7 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
     if (selection) {
       selection.removeAllRanges();
     }
-  }, [getSvTextarea, getActiveEditorElement]);
+  }, [getSvTextarea, getActiveEditorElement, cancelPendingAvoid]);
 
   // ESC 键关闭弹窗
   useEffect(() => {
@@ -553,13 +801,13 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
       range.surroundContents(span);
     }
 
-    // 滚动到第一个匹配
+    // 滚动到第一个匹配并在滚动结束后自动避让
     const firstHighlight = editorElement.querySelector('.find-highlight') as HTMLElement;
     if (firstHighlight) {
-      firstHighlight.scrollIntoView({ behavior: 'smooth', block: 'center' });
       firstHighlight.style.backgroundColor = '#ff9800'; // 当前匹配用不同颜色
+      scrollToHighlightAndAvoid(firstHighlight);
     }
-  }, [findText, vditor, clearHighlights, getSvTextarea, getActiveEditorElement]);
+  }, [findText, vditor, clearHighlights, getSvTextarea, getActiveEditorElement, scrollToHighlightAndAvoid]);
 
   /**
    * 查找下一个 - 滚动到下一个高亮
@@ -595,13 +843,13 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
     const nextIndex = currentMatch >= matchCount ? 1 : currentMatch + 1;
     setCurrentMatch(nextIndex);
 
-    // 找到并滚动到下一个匹配
+    // 找到并滚动到下一个匹配，滚动结束后自动避让
     const nextHighlight = editorElement.querySelector(`.find-highlight[data-match-index="${nextIndex}"]`) as HTMLElement;
     if (nextHighlight) {
-      nextHighlight.scrollIntoView({ behavior: 'smooth', block: 'center' });
       nextHighlight.style.backgroundColor = '#ff9800'; // 当前匹配用不同颜色
+      scrollToHighlightAndAvoid(nextHighlight);
     }
-  }, [findText, matchCount, currentMatch, getSvTextarea, getActiveEditorElement, handleFind]);
+  }, [findText, matchCount, currentMatch, getSvTextarea, getActiveEditorElement, handleFind, scrollToHighlightAndAvoid]);
 
   /**
    * 查找上一个
@@ -641,10 +889,10 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
 
     const prevHighlight = editorElement.querySelector(`.find-highlight[data-match-index="${prevIndex}"]`) as HTMLElement;
     if (prevHighlight) {
-      prevHighlight.scrollIntoView({ behavior: 'smooth', block: 'center' });
       prevHighlight.style.backgroundColor = '#ff9800';
+      scrollToHighlightAndAvoid(prevHighlight);
     }
-  }, [findText, matchCount, currentMatch, getSvTextarea, getActiveEditorElement, handleFind]);
+  }, [findText, matchCount, currentMatch, getSvTextarea, getActiveEditorElement, handleFind, scrollToHighlightAndAvoid]);
 
   /**
    * 替换功能 - 替换当前高亮的文本，然后查找下一个
