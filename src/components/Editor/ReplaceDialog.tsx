@@ -38,17 +38,39 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
   const svMatchesRef = useRef<Array<{ start: number; end: number }>>([]);
   const svCurrentIndexRef = useRef(0);
 
-  // 获取当前 SV 模式的 textarea（仅在 SV 模式下返回）
+  // 获取当前 SV 模式的 textarea（仅在 SV 模式下返回；IR/WYSIWYG 下不能误用隐藏的 textarea）
   const getSvTextarea = useCallback((): HTMLTextAreaElement | null => {
     if (vditor) {
       const internal = (vditor as any).vditor;
-      if (internal?.currentMode === 'sv') {
-        const el = internal?.sv?.element;
-        if (el instanceof HTMLTextAreaElement) return el;
-      }
+      if (!internal || internal.currentMode !== 'sv') return null;
+      const el = internal?.sv?.element;
+      return el instanceof HTMLTextAreaElement ? el : null;
     }
     const fallback = document.querySelector('textarea.vditor-sv.vditor-reset');
-    return fallback instanceof HTMLTextAreaElement ? fallback : null;
+    return fallback instanceof HTMLTextAreaElement && fallback.offsetParent !== null ? fallback : null;
+  }, [vditor]);
+
+  // 获取当前 IR/WYSIWYG 模式的编辑区 DOM（按当前模式精确匹配，避免选到隐藏的旧模式节点）
+  const getActiveEditorElement = useCallback((): HTMLElement | null => {
+    if (vditor) {
+      const internal = (vditor as any).vditor;
+      if (internal?.currentMode === 'ir' && internal.ir?.element instanceof HTMLElement) {
+        return internal.ir.element;
+      }
+      if (internal?.currentMode === 'wysiwyg' && internal.wysiwyg?.element instanceof HTMLElement) {
+        return internal.wysiwyg.element;
+      }
+    }
+    const selectors = [
+      '.vditor-ir .vditor-reset',
+      '.vditor-wysiwyg .vditor-reset',
+      '.vditor-reset',
+    ];
+    for (const selector of selectors) {
+      const el = document.querySelector(selector) as HTMLElement | null;
+      if (el && el.tagName !== 'TEXTAREA' && el.offsetParent !== null) return el;
+    }
+    return null;
   }, [vditor]);
 
   // 弹窗打开时自动聚焦到查找输入框
@@ -76,11 +98,7 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
       return;
     }
 
-    const editorElement = document.querySelector('.vditor-ir .vditor-reset') ||
-                        document.querySelector('.vditor-sv.vditor-reset') ||
-                        document.querySelector('.vditor-wysiwyg .vditor-reset') ||
-                        document.querySelector('.vditor-reset');
-    
+    const editorElement = getActiveEditorElement();
     if (!editorElement) return;
     
     const highlights = editorElement.querySelectorAll('.find-highlight');
@@ -97,7 +115,7 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
     if (selection) {
       selection.removeAllRanges();
     }
-  }, [getSvTextarea]);
+  }, [getSvTextarea, getActiveEditorElement]);
 
   // ESC 键关闭弹窗
   useEffect(() => {
@@ -193,12 +211,8 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
       return;
     }
 
-    // 获取编辑器元素
-    const editorElement = document.querySelector('.vditor-ir .vditor-reset') ||
-                        document.querySelector('.vditor-sv.vditor-reset') ||
-                        document.querySelector('.vditor-wysiwyg .vditor-reset') ||
-                        document.querySelector('.vditor-reset');
-    
+    // 获取当前模式对应的编辑器元素
+    const editorElement = getActiveEditorElement();
     if (!editorElement) {
       alert('无法找到编辑区域');
       return;
@@ -210,17 +224,17 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
     // 查找并高亮所有匹配
     const matches: {node: Text, start: number, end: number}[] = [];
     const walker = document.createTreeWalker(editorElement, NodeFilter.SHOW_TEXT, null);
-    const regex = new RegExp(escapeRegExp(findText), 'gi');
     
     let node;
     while (node = walker.nextNode() as Text) {
       const text = node.textContent || '';
+      const regex = new RegExp(escapeRegExp(findText), 'gi');
       let match;
-      while (match = regex.exec(text)) {
+      while ((match = regex.exec(text)) !== null) {
         matches.push({
           node,
           start: match.index,
-          end: match.index + findText.length
+          end: match.index + match[0].length
         });
       }
     }
@@ -256,7 +270,7 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
       firstHighlight.scrollIntoView({ behavior: 'smooth', block: 'center' });
       firstHighlight.style.backgroundColor = '#ff9800'; // 当前匹配用不同颜色
     }
-  }, [findText, vditor, clearHighlights, getSvTextarea]);
+  }, [findText, vditor, clearHighlights, getSvTextarea, getActiveEditorElement]);
 
   /**
    * 查找下一个 - 滚动到下一个高亮
@@ -278,12 +292,8 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
       return;
     }
 
-    // 获取编辑器元素
-    const editorElement = document.querySelector('.vditor-ir .vditor-reset') ||
-                        document.querySelector('.vditor-sv.vditor-reset') ||
-                        document.querySelector('.vditor-wysiwyg .vditor-reset') ||
-                        document.querySelector('.vditor-reset');
-    
+    // 获取当前模式对应的编辑器元素
+    const editorElement = getActiveEditorElement();
     if (!editorElement) return;
 
     // 重置所有高亮颜色
@@ -302,7 +312,50 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
       nextHighlight.scrollIntoView({ behavior: 'smooth', block: 'center' });
       nextHighlight.style.backgroundColor = '#ff9800'; // 当前匹配用不同颜色
     }
-  }, [findText, matchCount, currentMatch, getSvTextarea, handleFind]);
+  }, [findText, matchCount, currentMatch, getSvTextarea, getActiveEditorElement, handleFind]);
+
+  /**
+   * 查找上一个
+   */
+  const handleFindPrev = useCallback(() => {
+    if (!findText) return;
+
+    const svTextarea = getSvTextarea();
+    if (svTextarea) {
+      const matches = svMatchesRef.current;
+      if (matches.length === 0) {
+        handleFind();
+        return;
+      }
+      const prevIndex = (svCurrentIndexRef.current - 1 + matches.length) % matches.length;
+      svCurrentIndexRef.current = prevIndex;
+      setCurrentMatch(prevIndex + 1);
+      selectSvMatch(svTextarea, matches[prevIndex].start, matches[prevIndex].end);
+      return;
+    }
+
+    if (matchCount === 0) {
+      handleFind();
+      return;
+    }
+
+    const editorElement = getActiveEditorElement();
+    if (!editorElement) return;
+
+    const highlights = editorElement.querySelectorAll('.find-highlight');
+    highlights.forEach(el => {
+      (el as HTMLElement).style.backgroundColor = '#ffeb3b';
+    });
+
+    const prevIndex = currentMatch <= 1 ? matchCount : currentMatch - 1;
+    setCurrentMatch(prevIndex);
+
+    const prevHighlight = editorElement.querySelector(`.find-highlight[data-match-index="${prevIndex}"]`) as HTMLElement;
+    if (prevHighlight) {
+      prevHighlight.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      prevHighlight.style.backgroundColor = '#ff9800';
+    }
+  }, [findText, matchCount, currentMatch, getSvTextarea, getActiveEditorElement, handleFind]);
 
   /**
    * 替换功能 - 替换当前高亮的文本，然后查找下一个
@@ -346,17 +399,14 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
       return;
     }
 
-    // 获取编辑器元素
-    const editorElement = document.querySelector('.vditor-ir .vditor-reset') ||
-                        document.querySelector('.vditor-sv.vditor-reset') ||
-                        document.querySelector('.vditor-wysiwyg .vditor-reset') ||
-                        document.querySelector('.vditor-reset');
-    
+    // 获取当前模式对应的编辑器元素
+    const editorElement = getActiveEditorElement();
     if (!editorElement) return;
 
-    // 找到当前高亮的匹配（橙色背景）
-    const currentHighlight = editorElement.querySelector('.find-highlight[style*="rgb(255, 152, 0)"]') ||
-                            editorElement.querySelector('.find-highlight[style*="#ff9800"]');
+    // 找到当前匹配的高亮（优先按索引，兼容旧的内联颜色匹配）
+    const currentHighlight = editorElement.querySelector(`.find-highlight[data-match-index="${currentMatch}"]`) as HTMLElement ||
+                            editorElement.querySelector('.find-highlight[style*="rgb(255, 152, 0)"]') as HTMLElement ||
+                            editorElement.querySelector('.find-highlight[style*="#ff9800"]') as HTMLElement;
     
     if (currentHighlight) {
       // 创建range选中当前高亮的文本
@@ -368,7 +418,7 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
         selection.removeAllRanges();
         selection.addRange(range);
         
-        // 使用execCommand替换
+        // 使用execCommand替换（触发原生 input 事件，Vditor 会同步 store 与撤销栈）
         document.execCommand('insertText', false, replaceText);
         
         // 更新匹配数量
@@ -388,7 +438,7 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
       // 如果没有当前高亮，先查找
       handleFind();
     }
-  }, [findText, replaceText, vditor, matchCount, handleFind, getSvTextarea]);
+  }, [findText, replaceText, vditor, matchCount, currentMatch, handleFind, getSvTextarea, getActiveEditorElement]);
 
   /**
    * 全部替换
@@ -429,15 +479,25 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
       const count = matches ? matches.length : 0;
 
       if (count > 0) {
-        // 执行全部替换
-        const newContent = content.replace(regex, replaceText);
+        // 执行全部替换（按字面量替换，避免 $& 等替换模式被解释）
+        const newContent = content.replace(regex, () => replaceText);
         vditor.setValue(newContent);
+        // Vditor 的 setValue 不会触发 options.input，这里主动同步外部 store 与字数统计
+        try {
+          const internal = (vditor as any).vditor;
+          if (typeof internal?.options?.input === 'function') {
+            internal.options.input(vditor.getValue());
+          }
+        } catch (error) {
+          console.warn('同步替换结果失败:', error);
+        }
         
         // 提示替换数量
         alert(`已替换 ${count} 处`);
         
         // 重置状态
         setMatchCount(0);
+        setCurrentMatch(0);
       } else {
         alert('未找到匹配项');
       }
@@ -446,12 +506,14 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
     }
   }, [findText, replaceText, vditor, getSvTextarea]);
 
-  // 输入框回车触发查找下一个
+  // 输入框回车触发查找下一个，Shift+Enter 查找上一个
   const handleFindKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter') {
       e.preventDefault();
       e.stopPropagation();
-      if (matchCount > 0) {
+      if (e.shiftKey) {
+        handleFindPrev();
+      } else if (matchCount > 0) {
         handleFindNext();
       } else {
         handleFind();
@@ -552,20 +614,28 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
           </div>
           
           {/* 按钮组 */}
-          <div className="flex gap-2 pt-2">
-            {/* 查找下一个按钮 */}
+          <div className="grid grid-cols-2 gap-2 pt-2">
+            {/* 查找 / 查找下一个按钮 */}
             <button
               onClick={matchCount > 0 ? handleFindNext : handleFind}
               disabled={!findText}
-              className="flex-1 px-3 py-2 bg-[var(--editor-code-bg)] text-[var(--editor-text)] border border-[var(--editor-border)] rounded-md text-sm font-medium hover:bg-[var(--editor-surface)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+              className="px-3 py-2 bg-[var(--editor-code-bg)] text-[var(--editor-text)] border border-[var(--editor-border)] rounded-md text-sm font-medium hover:bg-[var(--editor-surface)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
             >
               {matchCount > 0 ? '查找下一个' : '查找'}
             </button>
             
             <button
+              onClick={handleFindPrev}
+              disabled={!findText}
+              className="px-3 py-2 bg-[var(--editor-code-bg)] text-[var(--editor-text)] border border-[var(--editor-border)] rounded-md text-sm font-medium hover:bg-[var(--editor-surface)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+            >
+              查找上一个
+            </button>
+            
+            <button
               onClick={handleReplace}
               disabled={!findText}
-              className="flex-1 px-3 py-2 bg-[var(--editor-code-bg)] text-[var(--editor-text)] border border-[var(--editor-border)] rounded-md text-sm font-medium hover:bg-[var(--editor-surface)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+              className="px-3 py-2 bg-[var(--editor-code-bg)] text-[var(--editor-text)] border border-[var(--editor-border)] rounded-md text-sm font-medium hover:bg-[var(--editor-surface)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
             >
               替换
             </button>
@@ -573,7 +643,7 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
             <button
               onClick={handleReplaceAll}
               disabled={!findText}
-              className="flex-1 px-3 py-2 bg-[var(--accent-500)] text-white rounded-md text-sm font-medium hover:bg-[var(--accent-600)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+              className="px-3 py-2 bg-[var(--accent-500)] text-white rounded-md text-sm font-medium hover:bg-[var(--accent-600)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
             >
               全部替换
             </button>
@@ -585,6 +655,9 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
           <div className="flex items-center gap-4">
             <span>
               <kbd className="px-1.5 py-0.5 bg-[var(--editor-code-bg)] border border-[var(--editor-border)] rounded text-[10px]">Enter</kbd> 查找下一个
+            </span>
+            <span>
+              <kbd className="px-1.5 py-0.5 bg-[var(--editor-code-bg)] border border-[var(--editor-border)] rounded text-[10px]">Shift+Enter</kbd> 查找上一个
             </span>
             <span>
               <kbd className="px-1.5 py-0.5 bg-[var(--editor-code-bg)] border border-[var(--editor-border)] rounded text-[10px]">Esc</kbd> 关闭
