@@ -104,7 +104,7 @@ function countPlainText(md: string): number {
 // ============================================
 // Vditor IR 撤销/重做后的光标恢复
 // ============================================
-// Vditor 3.11.2 的 undo 会整块替换 .vditor-reset 的 innerHTML，并用快照里的 <wbr> 恢复选区；
+// Vditor 4.0.1 的 undo 会整块替换 .vditor-reset 的 innerHTML，并用快照里的 <wbr> 恢复选区；
 // 在 IR 代码块中，快照里的 <wbr> 可能停留在代码块开头，导致撤销后光标跳回块首。
 // 这里在 undo/redo 前后按代码块源码文本内的偏移映射光标，只干预 IR 代码块内的选区。
 
@@ -908,7 +908,9 @@ export const VditorEditor = React.memo<VditorEditorProps>(({ path, isInPane }) =
           mark: true,
           sup: true,
           sub: true,
-        } as any,
+          callout: false,
+          inlineMath: true,
+        },
       },
       hint: {
         parse: false,
@@ -1021,6 +1023,7 @@ export const VditorEditor = React.memo<VditorEditorProps>(({ path, isInPane }) =
           name: 'line',
           tip: '分割线',
           tipPosition: 's',
+          prefix: '---',
         },
         {
           name: 'code',
@@ -1305,19 +1308,7 @@ const relativePath = `${imageDirectory}/${fileName}`;
         store.setMarkdownLength(initialValue.length);
         store.setWordCount(countPlainText(initialValue));
         
-        // 手动启用上标和下标功能（等待官方发布 3.11.3）
-        try {
-          const lute = (vditor as any).vditor?.lute;
-          if (lute) {
-            lute.SetSup(true);
-            lute.SetSub(true);
-            // 重新渲染当前内容
-            const currentValue = vditor.getValue();
-            vditor.setValue(currentValue);
-          }
-        } catch (e) {
-          console.warn('[Lute] 启用上标/下标失败:', e);
-        }
+        // 上标/下标已由 preview.markdown.sup/sub 配置在 setLute 阶段启用
          
 // 处理本地图片加载
          processLocalImages(containerRef.current!, path);
@@ -1358,7 +1349,7 @@ const relativePath = `${imageDirectory}/${fileName}`;
         const getActiveEditor = (): HTMLElement | null => {
           const selectors = [
             '.vditor-ir .vditor-reset',
-            '.vditor-sv .vditor-reset',
+            '.vditor-sv.vditor-reset',
             '.vditor-wysiwyg .vditor-reset',
           ];
           for (const sel of selectors) {
@@ -1453,7 +1444,7 @@ const relativePath = `${imageDirectory}/${fileName}`;
         
         const scrollTargets = [
           '.vditor-ir .vditor-reset',
-          '.vditor-sv .vditor-reset',
+          '.vditor-sv.vditor-reset',
           '.vditor-wysiwyg .vditor-reset',
         ];
         for (const sel of scrollTargets) {
@@ -1627,7 +1618,7 @@ const relativePath = `${imageDirectory}/${fileName}`;
             let vditorResetEl: HTMLElement | null = null;
             const selectors = [
               '.vditor-ir .vditor-reset',
-              '.vditor-sv .vditor-reset', 
+              '.vditor-sv.vditor-reset', 
               '.vditor-wysiwyg .vditor-reset',
               '.vditor-reset'
             ];
@@ -1653,7 +1644,7 @@ const relativePath = `${imageDirectory}/${fileName}`;
             let currentReset: HTMLElement | null = null;
             const selectors = [
               '.vditor-ir .vditor-reset',
-              '.vditor-sv .vditor-reset',
+              '.vditor-sv.vditor-reset',
               '.vditor-wysiwyg .vditor-reset',
               '.vditor-reset'
             ];
@@ -2197,13 +2188,17 @@ const relativePath = `${imageDirectory}/${fileName}`;
                 
                 await new Promise<void>((resolve) => {
                   Vditor.preview(tempDiv, result.content || '', {
-      cdn: VDITOR_CDN,
+                    cdn: VDITOR_CDN,
                     mode: document.documentElement.classList.contains('dark') ? 'dark' : 'light',
                     markdown: {
                       codeBlockPreview: true,
                       mathBlockPreview: true,
                       toc: false,
                       mark: true,
+                      sup: true,
+                      sub: true,
+                      callout: false,
+                      inlineMath: true,
                     },
                     after: () => resolve(),
                   });
@@ -2641,7 +2636,7 @@ const relativePath = `${imageDirectory}/${fileName}`;
         };
 
         // 原生 input 事件：只对白名单 inputType 触发自动滚动
-        // Vditor 3.11.2 的 undo 直接重设 innerHTML 并调用 options.input，不会触发原生 input 事件
+        // Vditor 4.0.1 的 undo 直接重设 innerHTML 并调用 options.input，不会触发原生 input 事件
         const AUTO_SCROLL_INPUT_TYPES = new Set([
           'insertText',
           'insertParagraph',
@@ -2682,7 +2677,7 @@ const relativePath = `${imageDirectory}/${fileName}`;
           vditorResetForScroll.addEventListener('keydown', handleKeyDown as EventListener);
         }
         
-        // 修复 Vditor 3.11.2 IR 撤销/重做相关问题：
+        // 修复 Vditor 4.0.1 IR 撤销/重做相关问题：
         // 1) undo/redo 后恢复代码块内光标（Vditor 快照里的 <wbr> 可能停留在代码块开头）
         // 2) 中文输入法每次 compositionend 立即落一个独立撤销快照：Vditor 的 processAfterRender
         //    用 undoDelay(800ms) 防抖，会清掉上一次定时器，把 800ms 内的多次上屏合并成一步；
