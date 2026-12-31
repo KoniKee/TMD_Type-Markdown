@@ -54,9 +54,16 @@ function writeStoredDialogPosition(position: DialogPosition) {
   }
 }
 
-function clampDialogPosition(x: number, y: number, width: number, height: number): DialogPosition {
-  const maxX = Math.max(DIALOG_MARGIN, window.innerWidth - width - DIALOG_MARGIN);
-  const maxY = Math.max(DIALOG_MARGIN, window.innerHeight - height - DIALOG_MARGIN);
+function clampDialogPosition(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  viewportWidth: number,
+  viewportHeight: number,
+): DialogPosition {
+  const maxX = Math.max(DIALOG_MARGIN, viewportWidth - width - DIALOG_MARGIN);
+  const maxY = Math.max(DIALOG_MARGIN, viewportHeight - height - DIALOG_MARGIN);
   return {
     x: Math.min(Math.max(x, DIALOG_MARGIN), maxX),
     y: Math.min(Math.max(y, DIALOG_MARGIN), maxY),
@@ -64,7 +71,11 @@ function clampDialogPosition(x: number, y: number, width: number, height: number
 }
 
 function getDefaultDialogPosition(width: number, height: number): DialogPosition {
-  return clampDialogPosition((window.innerWidth - width) / 2, 80, width, height);
+  return clampDialogPosition((window.innerWidth - width) / 2, 80, width, height, window.innerWidth, window.innerHeight);
+}
+
+function applyDialogTransform(el: HTMLElement, position: DialogPosition) {
+  el.style.transform = `translate3d(${position.x}px, ${position.y}px, 0)`;
 }
 
 function getInitialDialogPosition(): DialogPosition {
@@ -103,7 +114,6 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
   const svCurrentIndexRef = useRef(0);
   // 弹窗拖动与位置持久化
   const [position, setPosition] = useState<DialogPosition>(getInitialDialogPosition);
-  const [isDragging, setIsDragging] = useState(false);
   const dialogRef = useRef<HTMLDivElement>(null);
   const positionRef = useRef<DialogPosition>(position);
   const hasCustomPositionRef = useRef(false);
@@ -113,13 +123,25 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
     startY: number;
     originX: number;
     originY: number;
+    width: number;
+    height: number;
+    viewportWidth: number;
+    viewportHeight: number;
+    lastClientX: number;
+    lastClientY: number;
+    pendingX: number;
+    pendingY: number;
+    rafId: number | null;
     previousUserSelect: string;
     focusTarget: HTMLElement | null;
+    handleEl: HTMLElement | null;
   } | null>(null);
 
   const updatePosition = useCallback((next: DialogPosition) => {
     positionRef.current = next;
     setPosition(next);
+    const el = dialogRef.current;
+    if (el) applyDialogTransform(el, next);
   }, []);
 
   // 获取当前 SV 模式的 textarea（仅在 SV 模式下返回；IR/WYSIWYG 下不能误用隐藏的 textarea）
@@ -180,7 +202,7 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
     const saved = readStoredDialogPosition();
     if (saved) {
       hasCustomPositionRef.current = true;
-      const clamped = clampDialogPosition(saved.x, saved.y, width, height);
+      const clamped = clampDialogPosition(saved.x, saved.y, width, height, window.innerWidth, window.innerHeight);
       updatePosition(clamped);
       if (clamped.x !== saved.x || clamped.y !== saved.y) {
         writeStoredDialogPosition(clamped);
@@ -199,9 +221,31 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
       if (!el) return;
       const width = el.offsetWidth;
       const height = el.offsetHeight;
+      const viewportWidth = window.innerWidth;
+      const viewportHeight = window.innerHeight;
+      const activeDrag = dragStateRef.current;
+      if (activeDrag) {
+        if (activeDrag.rafId !== null) {
+          cancelAnimationFrame(activeDrag.rafId);
+          activeDrag.rafId = null;
+        }
+        activeDrag.width = width;
+        activeDrag.height = height;
+        activeDrag.viewportWidth = viewportWidth;
+        activeDrag.viewportHeight = viewportHeight;
+        const current = positionRef.current;
+        const clamped = clampDialogPosition(current.x, current.y, width, height, viewportWidth, viewportHeight);
+        activeDrag.originX = clamped.x - (activeDrag.lastClientX - activeDrag.startX);
+        activeDrag.originY = clamped.y - (activeDrag.lastClientY - activeDrag.startY);
+        activeDrag.pendingX = clamped.x;
+        activeDrag.pendingY = clamped.y;
+        updatePosition(clamped);
+        writeStoredDialogPosition(clamped);
+        return;
+      }
       if (hasCustomPositionRef.current) {
         const current = positionRef.current || readStoredDialogPosition() || getDefaultDialogPosition(width, height);
-        const clamped = clampDialogPosition(current.x, current.y, width, height);
+        const clamped = clampDialogPosition(current.x, current.y, width, height, viewportWidth, viewportHeight);
         updatePosition(clamped);
         writeStoredDialogPosition(clamped);
       } else {
@@ -212,11 +256,14 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
     return () => window.removeEventListener('resize', handleResize);
   }, [isOpen, updatePosition]);
 
-  // 拖动结束/组件卸载时恢复 body 的文本选择状态
+  // 拖动结束/组件卸载时清理 rAF、恢复 body 文本选择与拖动光标
   useEffect(() => {
     return () => {
-      if (dragStateRef.current) {
-        document.body.style.userSelect = dragStateRef.current.previousUserSelect;
+      const drag = dragStateRef.current;
+      if (drag) {
+        if (drag.rafId !== null) cancelAnimationFrame(drag.rafId);
+        document.body.style.userSelect = drag.previousUserSelect;
+        drag.handleEl?.style.removeProperty('cursor');
         dragStateRef.current = null;
       }
     };
@@ -230,12 +277,14 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
     const el = dialogRef.current;
     if (!el) return;
 
-    const rect = el.getBoundingClientRect();
-    const origin = positionRef.current || { x: rect.left, y: rect.top };
     const width = el.offsetWidth;
     const height = el.offsetHeight;
-    const clampedOrigin = clampDialogPosition(origin.x, origin.y, width, height);
-    updatePosition(clampedOrigin);
+    const viewportWidth = window.innerWidth;
+    const viewportHeight = window.innerHeight;
+    const origin = positionRef.current;
+    const clampedOrigin = clampDialogPosition(origin.x, origin.y, width, height, viewportWidth, viewportHeight);
+    positionRef.current = clampedOrigin;
+    applyDialogTransform(el, clampedOrigin);
     hasCustomPositionRef.current = true;
 
     // 阻止默认的文本选择与焦点转移，避免查找输入框失焦
@@ -248,38 +297,65 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
     const focusTarget = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const previousUserSelect = document.body.style.userSelect;
     document.body.style.userSelect = 'none';
+    e.currentTarget.style.cursor = 'grabbing';
     dragStateRef.current = {
       pointerId: e.pointerId,
       startX: e.clientX,
       startY: e.clientY,
       originX: clampedOrigin.x,
       originY: clampedOrigin.y,
+      width,
+      height,
+      viewportWidth,
+      viewportHeight,
+      lastClientX: e.clientX,
+      lastClientY: e.clientY,
+      pendingX: clampedOrigin.x,
+      pendingY: clampedOrigin.y,
+      rafId: null,
       previousUserSelect,
       focusTarget,
+      handleEl: e.currentTarget,
     };
-    setIsDragging(true);
-  }, [updatePosition]);
+  }, []);
 
   const handleDragPointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     const drag = dragStateRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
-    const el = dialogRef.current;
-    if (!el) return;
     e.preventDefault();
+    drag.lastClientX = e.clientX;
+    drag.lastClientY = e.clientY;
     const next = clampDialogPosition(
       drag.originX + (e.clientX - drag.startX),
       drag.originY + (e.clientY - drag.startY),
-      el.offsetWidth,
-      el.offsetHeight,
+      drag.width,
+      drag.height,
+      drag.viewportWidth,
+      drag.viewportHeight,
     );
-    updatePosition(next);
-  }, [updatePosition]);
+    positionRef.current = next;
+    drag.pendingX = next.x;
+    drag.pendingY = next.y;
+    if (drag.rafId !== null) return;
+    drag.rafId = requestAnimationFrame(() => {
+      if (dragStateRef.current !== drag) return;
+      drag.rafId = null;
+      const el = dialogRef.current;
+      if (el) applyDialogTransform(el, { x: drag.pendingX, y: drag.pendingY });
+    });
+  }, []);
 
   const handleDragPointerUp = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     const drag = dragStateRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
+    if (drag.rafId !== null) {
+      cancelAnimationFrame(drag.rafId);
+      drag.rafId = null;
+    }
     dragStateRef.current = null;
-    setIsDragging(false);
+    const el = dialogRef.current;
+    const finalPosition = positionRef.current;
+    if (el) applyDialogTransform(el, finalPosition);
     try {
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
@@ -287,11 +363,11 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
     } catch {
       // ignore
     }
+    drag.handleEl?.style.removeProperty('cursor');
     document.body.style.userSelect = drag.previousUserSelect;
-    const current = positionRef.current;
-    if (current) {
-      writeStoredDialogPosition(current);
-    }
+    writeStoredDialogPosition(finalPosition);
+    // 拖动结束才同步回 React state（视觉 transform 已是最新值，提交不会跳动）
+    setPosition(finalPosition);
     // 拖动后恢复拖动前的焦点（通常是查找输入框）
     const focusTarget = drag.focusTarget;
     if (focusTarget && document.contains(focusTarget) && document.activeElement !== focusTarget) {
@@ -752,10 +828,12 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
       {/* 弹窗内容 */}
       <div 
         ref={dialogRef}
-        className="absolute z-10 bg-[var(--editor-bg)] border border-[var(--editor-border)] rounded-lg shadow-xl p-5 w-[360px] max-w-[calc(100vw-16px)] max-h-[calc(100vh-16px)] overflow-y-auto animate-in fade-in slide-in-from-top-4 duration-200"
+        className="absolute z-10 bg-[var(--editor-bg)] border border-[var(--editor-border)] rounded-lg shadow-xl p-5 w-[360px] max-w-[calc(100vw-16px)] max-h-[calc(100vh-16px)] overflow-y-auto"
         style={{
-          left: position.x,
-          top: position.y,
+          left: 0,
+          top: 0,
+          transform: `translate3d(${position.x}px, ${position.y}px, 0)`,
+          willChange: 'transform',
         }}
         onClick={stopPropagation}
         onKeyDown={stopPropagation}
@@ -764,7 +842,7 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
       >
         {/* 标题栏（拖动区域） */}
         <div
-          className={`flex items-center justify-between mb-4 select-none ${isDragging ? 'cursor-grabbing' : 'cursor-grab'}`}
+          className="flex items-center justify-between mb-4 select-none cursor-grab"
           style={{ touchAction: 'none' }}
           onPointerDown={handleDragPointerDown}
           onPointerMove={handleDragPointerMove}
