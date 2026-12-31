@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import Vditor from 'vditor';
 
 // 扩展Window类型，添加find方法
@@ -12,6 +12,70 @@ interface ReplaceDialogProps {
   isOpen: boolean;
   onClose: () => void;
   vditor: Vditor | null;
+}
+
+interface DialogPosition {
+  x: number;
+  y: number;
+}
+
+const DIALOG_MARGIN = 8;
+const DIALOG_STORAGE_KEY = 'tmd:replace-dialog-position';
+let memoryDialogPosition: DialogPosition | null = null;
+
+function isValidDialogPosition(value: unknown): value is DialogPosition {
+  if (!value || typeof value !== 'object') return false;
+  const pos = value as { x?: unknown; y?: unknown };
+  return typeof pos.x === 'number' && Number.isFinite(pos.x) && typeof pos.y === 'number' && Number.isFinite(pos.y);
+}
+
+function readStoredDialogPosition(): DialogPosition | null {
+  try {
+    const raw = window.localStorage.getItem(DIALOG_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (isValidDialogPosition(parsed)) {
+        memoryDialogPosition = parsed;
+        return parsed;
+      }
+    }
+  } catch {
+    // localStorage 不可用时退回模块级状态
+  }
+  return memoryDialogPosition;
+}
+
+function writeStoredDialogPosition(position: DialogPosition) {
+  memoryDialogPosition = position;
+  try {
+    window.localStorage.setItem(DIALOG_STORAGE_KEY, JSON.stringify(position));
+  } catch {
+    // ignore
+  }
+}
+
+function clampDialogPosition(x: number, y: number, width: number, height: number): DialogPosition {
+  const maxX = Math.max(DIALOG_MARGIN, window.innerWidth - width - DIALOG_MARGIN);
+  const maxY = Math.max(DIALOG_MARGIN, window.innerHeight - height - DIALOG_MARGIN);
+  return {
+    x: Math.min(Math.max(x, DIALOG_MARGIN), maxX),
+    y: Math.min(Math.max(y, DIALOG_MARGIN), maxY),
+  };
+}
+
+function getDefaultDialogPosition(width: number, height: number): DialogPosition {
+  return clampDialogPosition((window.innerWidth - width) / 2, 80, width, height);
+}
+
+function getInitialDialogPosition(): DialogPosition {
+  if (typeof window === 'undefined') return { x: 0, y: 80 };
+  const saved = readStoredDialogPosition();
+  if (saved) return saved;
+  const estimatedWidth = Math.min(360, window.innerWidth - DIALOG_MARGIN * 2);
+  return {
+    x: Math.max(DIALOG_MARGIN, (window.innerWidth - estimatedWidth) / 2),
+    y: 80,
+  };
 }
 
 /**
@@ -37,6 +101,26 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
   // Vditor 4.0.0+ 的 SV 模式改为 <textarea>，无法用 DOM 节点高亮，改用 value 偏移记录匹配
   const svMatchesRef = useRef<Array<{ start: number; end: number }>>([]);
   const svCurrentIndexRef = useRef(0);
+  // 弹窗拖动与位置持久化
+  const [position, setPosition] = useState<DialogPosition>(getInitialDialogPosition);
+  const [isDragging, setIsDragging] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const positionRef = useRef<DialogPosition>(position);
+  const hasCustomPositionRef = useRef(false);
+  const dragStateRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+    previousUserSelect: string;
+    focusTarget: HTMLElement | null;
+  } | null>(null);
+
+  const updatePosition = useCallback((next: DialogPosition) => {
+    positionRef.current = next;
+    setPosition(next);
+  }, []);
 
   // 获取当前 SV 模式的 textarea（仅在 SV 模式下返回；IR/WYSIWYG 下不能误用隐藏的 textarea）
   const getSvTextarea = useCallback((): HTMLTextAreaElement | null => {
@@ -85,6 +169,135 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
       svCurrentIndexRef.current = 0;
     }
   }, [isOpen]);
+
+  // 首次打开居中（顶部），之后恢复上次拖动位置并夹回视口内
+  useLayoutEffect(() => {
+    if (!isOpen) return;
+    const el = dialogRef.current;
+    if (!el) return;
+    const width = el.offsetWidth;
+    const height = el.offsetHeight;
+    const saved = readStoredDialogPosition();
+    if (saved) {
+      hasCustomPositionRef.current = true;
+      const clamped = clampDialogPosition(saved.x, saved.y, width, height);
+      updatePosition(clamped);
+      if (clamped.x !== saved.x || clamped.y !== saved.y) {
+        writeStoredDialogPosition(clamped);
+      }
+    } else {
+      hasCustomPositionRef.current = false;
+      updatePosition(getDefaultDialogPosition(width, height));
+    }
+  }, [isOpen, updatePosition]);
+
+  // 窗口尺寸/缩放变化时重新夹紧弹窗位置
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleResize = () => {
+      const el = dialogRef.current;
+      if (!el) return;
+      const width = el.offsetWidth;
+      const height = el.offsetHeight;
+      if (hasCustomPositionRef.current) {
+        const current = positionRef.current || readStoredDialogPosition() || getDefaultDialogPosition(width, height);
+        const clamped = clampDialogPosition(current.x, current.y, width, height);
+        updatePosition(clamped);
+        writeStoredDialogPosition(clamped);
+      } else {
+        updatePosition(getDefaultDialogPosition(width, height));
+      }
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, [isOpen, updatePosition]);
+
+  // 拖动结束/组件卸载时恢复 body 的文本选择状态
+  useEffect(() => {
+    return () => {
+      if (dragStateRef.current) {
+        document.body.style.userSelect = dragStateRef.current.previousUserSelect;
+        dragStateRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleDragPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || !e.isPrimary) return;
+    const target = e.target as HTMLElement | null;
+    // 关闭按钮等交互元素保持原有行为，不触发拖动
+    if (target?.closest('button, input, textarea, select, a')) return;
+    const el = dialogRef.current;
+    if (!el) return;
+
+    const rect = el.getBoundingClientRect();
+    const origin = positionRef.current || { x: rect.left, y: rect.top };
+    const width = el.offsetWidth;
+    const height = el.offsetHeight;
+    const clampedOrigin = clampDialogPosition(origin.x, origin.y, width, height);
+    updatePosition(clampedOrigin);
+    hasCustomPositionRef.current = true;
+
+    // 阻止默认的文本选择与焦点转移，避免查找输入框失焦
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    const focusTarget = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const previousUserSelect = document.body.style.userSelect;
+    document.body.style.userSelect = 'none';
+    dragStateRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      originX: clampedOrigin.x,
+      originY: clampedOrigin.y,
+      previousUserSelect,
+      focusTarget,
+    };
+    setIsDragging(true);
+  }, [updatePosition]);
+
+  const handleDragPointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragStateRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const el = dialogRef.current;
+    if (!el) return;
+    e.preventDefault();
+    const next = clampDialogPosition(
+      drag.originX + (e.clientX - drag.startX),
+      drag.originY + (e.clientY - drag.startY),
+      el.offsetWidth,
+      el.offsetHeight,
+    );
+    updatePosition(next);
+  }, [updatePosition]);
+
+  const handleDragPointerUp = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragStateRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    dragStateRef.current = null;
+    setIsDragging(false);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+    document.body.style.userSelect = drag.previousUserSelect;
+    const current = positionRef.current;
+    if (current) {
+      writeStoredDialogPosition(current);
+    }
+    // 拖动后恢复拖动前的焦点（通常是查找输入框）
+    const focusTarget = drag.focusTarget;
+    if (focusTarget && document.contains(focusTarget) && document.activeElement !== focusTarget) {
+      focusTarget.focus({ preventScroll: true });
+    }
+  }, []);
 
   // 清除所有高亮
   const clearHighlights = useCallback(() => {
@@ -529,7 +742,7 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center pt-20">
+    <div className="fixed inset-0 z-50">
       {/* 遮罩层 */}
       <div 
         className="absolute inset-0"
@@ -538,14 +751,26 @@ export const ReplaceDialog: React.FC<ReplaceDialogProps> = ({
       
       {/* 弹窗内容 */}
       <div 
-        className="relative bg-[var(--editor-bg)] border border-[var(--editor-border)] rounded-lg shadow-xl p-5 min-w-[360px] animate-in fade-in slide-in-from-top-4 duration-200"
+        ref={dialogRef}
+        className="absolute z-10 bg-[var(--editor-bg)] border border-[var(--editor-border)] rounded-lg shadow-xl p-5 w-[360px] max-w-[calc(100vw-16px)] max-h-[calc(100vh-16px)] overflow-y-auto animate-in fade-in slide-in-from-top-4 duration-200"
+        style={{
+          left: position.x,
+          top: position.y,
+        }}
         onClick={stopPropagation}
         onKeyDown={stopPropagation}
         onKeyUp={stopPropagation}
         onKeyPress={stopPropagation}
       >
-        {/* 标题栏 */}
-        <div className="flex items-center justify-between mb-4">
+        {/* 标题栏（拖动区域） */}
+        <div
+          className={`flex items-center justify-between mb-4 select-none ${isDragging ? 'cursor-grabbing' : 'cursor-grab'}`}
+          style={{ touchAction: 'none' }}
+          onPointerDown={handleDragPointerDown}
+          onPointerMove={handleDragPointerMove}
+          onPointerUp={handleDragPointerUp}
+          onPointerCancel={handleDragPointerUp}
+        >
           <h3 className="text-base font-medium text-[var(--editor-text)]">查找和替换</h3>
           <button
             onClick={() => { clearHighlights(); onClose(); }}
